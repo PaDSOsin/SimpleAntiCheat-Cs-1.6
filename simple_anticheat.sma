@@ -110,6 +110,95 @@
  *       - answers are matched to a check by an answer counter instead of
  *         comparing game time stamps.
  *
+ * 1.4.0 (security review):
+ *   Bypasses / vulnerabilities closed:
+ *     - #5 / cvar checks: any answer cleared the failed checks counter, so a
+ *       cheat that silently drops only the queries for its own cvars (and
+ *       answers the rest) was never caught. Every query now carries a serial
+ *       and a slot; answers come back in order, so a query that is missed
+ *       while the next queries of the same check are answered was dropped on
+ *       purpose -> new #25 (QUERY_SELECT). The order of a check is shuffled
+ *       every time (the trap cvar is no longer always the last one).
+ *     - settings re-check (#13, #16, #21): a cheat could drop only the
+ *       re-check queries and the detection was silently discarded. If later
+ *       queries are answered, the detection is applied; a fully silent client
+ *       gets one retry, then the detection is dropped as before.
+ *     - settings re-check: a cheat that reports a different value on every
+ *       re-check cancelled every detection. Repeated cancels -> #29 (SETTINGS).
+ *     - #16 (gcd): reporting m_filter 1 disabled the mouse step checks (gcd,
+ *       smooth, silent off-step). With m_filter the client averages two mouse
+ *       reads, so the step is half of sensitivity * m_yaw (ac_gcd_filter).
+ *     - #4 (speed): a ping above ac_lag_ping disabled the speed check, so fake
+ *       latency + speedhack was never detected. A stable high ping no longer
+ *       hides the speed check, only loss, server hitches and ping jitter
+ *       above ac_lag_jitter do (ac_lag_jitter 0 = old behaviour).
+ *     - answer spoofing: cvar name and value of an answer come from the
+ *       client. The name of the answer must match the query (a forged reply
+ *       -> #15), detection details use the names from the plugin lists.
+ *     - log injection: client strings (cvar values, names) could contain line
+ *       breaks and forge lines in anticheat.log; control chars are removed.
+ *     - kick / ban reason: only printable ASCII from the client value is kept.
+ *     - #3 (file): repeated inconsistent_file calls for a player that was
+ *       already punished are ignored, VL is saved before the kick.
+ *   New checks:
+ *     - #25 QUERY_SELECT: selective cvar query blocking (see above).
+ *     - #26 FAKELAG: packets choked on purpose (fakelag / fake latency): the
+ *       client renders many frames but sends very few packets per second.
+ *     - #27 SLOWMO: usercmds carry much less game time than real time passes
+ *       (airstuck, slow motion / negative speedhack, host_framerate abuse).
+ *     - #28 ROLL: view roll in usercmds (anti-aim); a normal client sends 0.
+ *     - #29 SETTINGS: client settings change on every re-check.
+ *   amx_acstats shows the new counters, host_framerate is protected by default.
+ *
+ * 1.4.1:
+ *   - #12 (nokeys): honest players were punished while moving by inertia
+ *     (no keys pressed, the player is still carried along). Two causes:
+ *       - only keyed frames were clean samples; frames without keys were not
+ *         samples at all, so while the player coasted without keys the
+ *         stream got only bad samples and a few stray frames over the whole
+ *         ac_window reached ac_nokeys_percent. Now every live frame (view not
+ *         frozen) is a sample, frames with no move or a held-over move are
+ *         clean, so the check really measures the share of frames that move
+ *         without keys;
+ *       - the held-over state was dropped on the first zero frame or when
+ *         the opposite key was pressed, but the client resumes the held-over
+ *         move after that, and every following frame was "without keys". Now
+ *         the held-over direction is kept while a key of the axis is held and
+ *         is dropped only after NK_RELEASE_MS of no move and no key, or when
+ *         a move in a new direction comes without a key (auto strafe).
+ *
+ * 1.5.1:
+ *   - #12 (nokeys): honest players were banned after running / jumping into
+ *     a wall. Causes and fixes:
+ *       - every usercmd was one sample of a RING (64) sized stream, so the
+ *         "ac_window" of 60 sec really held only the last 64 frames, i.e.
+ *         0.06 - 0.6 sec depending on fps. A short burst of frames without
+ *         keys (a collision, a key tap, a client glitch) was enough to reach
+ *         ac_nokeys_percent, and at 100% the confidence multiplier made the
+ *         VL 60 * 2 = 120 >= ac_vl_kick: a ban from a single moment. Now a
+ *         sample is NK_BUCKET_MS (250 ms) of usercmd time; it is bad when
+ *         at least NK_BUCKET_BAD (50) percent of that time moved without
+ *         keys. ac_nokeys_samples now counts these parts (50 = 12.5 sec of
+ *         movement), so the stream covers the whole window, and a check
+ *         needs several seconds of moving without keys;
+ *       - NoKeys no longer uses the confidence multiplier (ac_vl_scale):
+ *         one detection adds exactly ac_nokeys_vl, so with the defaults
+ *         (60 / 100) a player is punished only after two detections;
+ *       - wall / obstacle contact: a frame without keys is not counted while
+ *         the player is blocked by a wall or another player (a hull trace
+ *         of NK_WALL_DIST units in the move or velocity direction hits a
+ *         solid, or the player is stuck in it) and for NK_WALL_GRACE seconds
+ *         plus ping after a contact or a sharp speed loss (bump: speed above
+ *         NK_BUMP_SPEED fell below NK_BUMP_RATIO of the previous frame).
+ *         amx_acdebug marks such frames with WALL;
+ *       - a key that is pressed and released inside one client frame gives
+ *         a part of the move (CL_KeyState 0.25) but its key bit is already
+ *         cleared. That single frame was counted as moving without keys and,
+ *         worse, ended the held-over state, so every following held-over
+ *         frame was "without keys" too. A single frame in a new direction
+ *         without a key is now ignored and keeps the held-over state; only
+ *         a second such frame in a row (any direction) counts.
+ *
  * Commands:
  *   amx_acstats [name|#userid]           - VL and sample counters
  *   amx_acdebug <name|#userid> [seconds] - dump usercmds to the debug log
@@ -127,7 +216,7 @@
 #include <hlsdk_const>
 #include <nvault>
 #define PLUGIN  "Simple AntiCheat"
-#define VERSION "1.3.5"
+#define VERSION "1.5.1"
 #define AUTHOR  "Rust"
 // Player slots and task id bases
 #define MAXP              33
@@ -172,6 +261,11 @@
 // Batch size and delay of a full check are cvars (ac_query_batch / _delay).
 #define QUERY_PROBE       "sensitivity"
 #define QUERY_PROBE_GAP   10.0
+// Slots of one full check: cheat + protected + settings cvars + trap cvar
+#define QSLOTS            (MAX_LIST * 2 + CL_TOTAL + 1)
+// Selective blocking: a missed query counts only when a query sent at most
+// SEL_NEAR seconds after it in the same check was answered
+#define SEL_NEAR          1.5
 // Kick reason: full length and the part taken from the detection detail
 #define REASON_LEN        128
 #define REASON_DETAIL     96
@@ -281,6 +375,11 @@ enum
     DETECT_SMOOTH,          // #22
     DETECT_HEADSHOT,        // #23
     DETECT_AUTOSTOP,        // #24
+    DETECT_QUERY_SELECT,    // #25
+    DETECT_FAKELAG,         // #26
+    DETECT_SLOWMO,          // #27
+    DETECT_ROLL,            // #28
+    DETECT_SETTINGS,        // #29
     DETECT_TOTAL
 };
 // Detection names, shown in brackets after "Detect #N"
@@ -310,7 +409,12 @@ new const g_szDetectName[DETECT_TOTAL][] =
     "SILENT",
     "SMOOTH",
     "HEADSHOT",
-    "AUTOSTOP"
+    "AUTOSTOP",
+    "QUERY_SELECT",
+    "FAKELAG",
+    "SLOWMO",
+    "ROLL",
+    "SETTINGS"
 };
 // Cvar indexes
 enum
@@ -454,6 +558,29 @@ enum
     CV_AUTOSTOP_COUNT,
     CV_AUTOSTOP_WINDOW,
     CV_AUTOSTOP_VL,
+    CV_LAG_JITTER,
+    CV_GCD_FILTER,
+    CV_QUERY_SELECT,
+    CV_QUERY_SELECT_CHECKS,
+    CV_QUERY_SELECT_VL,
+    CV_FAKELAG,
+    CV_FAKELAG_PPS,
+    CV_FAKELAG_FPS,
+    CV_FAKELAG_SECS,
+    CV_FAKELAG_VL,
+    CV_SLOWMO,
+    CV_SLOWMO_RATIO,
+    CV_SLOWMO_FRAMES,
+    CV_SLOWMO_SECS,
+    CV_SLOWMO_VL,
+    CV_ROLL,
+    CV_ROLL_LIMIT,
+    CV_ROLL_WARNS,
+    CV_ROLL_VL,
+    CV_SETTINGS,
+    CV_SETTINGS_CANCELS,
+    CV_SETTINGS_WINDOW,
+    CV_SETTINGS_VL,
     CV_PUNISH,
     CV_BAN_TIME,
     CV_ADMIN_NOTIFY,
@@ -470,13 +597,15 @@ new const g_szProtCvarsDef[][] =
     "r_fullbright",
     "gl_wireframe",
     "r_drawentities",
-    "gl_monolights"
+    "gl_monolights",
+    "host_framerate"
 };
 new const Float:g_fProtAllowedDef[] =
 {
     0.0,
     0.0,
     1.0,
+    0.0,
     0.0
 };
 // Client cvars and their stock values
@@ -622,11 +751,45 @@ new g_iSrvAnswered;
 new bool:g_bSrvWarned;
 new g_szKickReason[MAXP][REASON_LEN];
 new Float:g_fCl[MAXP][CL_TOTAL];
+// Query serials: every query carries a serial, answers arrive in order, so
+// the highest answered serial tells which queries the client already handled
+new g_iQSerial[MAXP];
+new g_iQMaxAns[MAXP];
+// Slots of the current full check (shuffled order of the query idents).
+// Ident = position in the unshuffled list: cheat, protected, settings, trap.
+new g_iSlotCount[MAXP];
+new g_iSlotIdent[MAXP][QSLOTS];
+new g_iSlotSerial[MAXP][QSLOTS];
+new Float:g_fSlotTime[MAXP][QSLOTS];
+new bool:g_bSlotSent[MAXP][QSLOTS];
+new bool:g_bSlotAns[MAXP][QSLOTS];
+new bool:g_bCheckEval[MAXP];
+// Checks in a row in which an ident was dropped selectively
+new g_iIdentMiss[MAXP][QSLOTS];
+new g_iSelMaxMiss[MAXP];
+new bool:g_bUnknownLogged[MAXP];
 // Settings verification
 new g_iVerifyLeft[MAXP][VERIFY_KINDS];
 new bool:g_bVerifyChanged[MAXP][VERIFY_KINDS];
 new Float:g_fVerifyMult[MAXP][VERIFY_KINDS];
 new g_szVerifyDetail[MAXP][VERIFY_KINDS][256];
+// Last serial of the re-check queries, retries, and cancels by changed settings
+new g_iVerifySerial[MAXP][VERIFY_KINDS];
+new g_iVerifyTry[MAXP][VERIFY_KINDS];
+new g_iSetCancel[MAXP];
+new Float:g_fSetCancelStart[MAXP];
+// Per-second network / time checks (fakelag, slowmo, roll)
+new g_iPackets[MAXP];
+new Float:g_fLastCmdTime[MAXP];
+new bool:g_bDeadSec[MAXP];
+new g_iRollCount[MAXP];
+new Float:g_fLastBadRoll[MAXP];
+new g_iPrevPing[MAXP];
+new g_iSecPackets[MAXP][SEC_RING];
+new g_iSecRoll[MAXP][SEC_RING];
+new bool:g_bSecFull[MAXP][SEC_RING];
+new bool:g_bSecNet[MAXP][SEC_RING];
+new bool:g_bSecLoss[MAXP][SEC_RING];
 // Ground state and jump / duck buttons
 new g_iGroundFrames[MAXP];
 new g_iGroundMs[MAXP];
@@ -650,6 +813,30 @@ new g_iBtnPendAir[MAXP][2];
 #define NK_FWD            0
 #define NK_SIDE           1
 new g_iNkSign[MAXP][2];
+// Direction of the last held-over move (kept while the opposite key briefly
+// cancels it) and the usercmd time without move and key on the axis
+#define NK_RELEASE_MS     500
+new g_iNkHeld[MAXP][2];
+new g_iNkIdleMs[MAXP][2];
+// Direction of the last frame without a key in a new direction (a one
+// frame key tap is ignored, a second frame in a row counts), 0 = none
+new g_iNkPend[MAXP][2];
+// Samples are parts of NK_BUCKET_MS usercmd time; a part is bad when at
+// least NK_BUCKET_BAD percent of its time moved without keys
+#define NK_BUCKET_MS      250
+#define NK_BUCKET_BAD     50
+new g_iNkBucketMs[MAXP];
+new g_iNkBadMs[MAXP];
+// Wall / obstacle contact: hull trace distance, a speed loss that counts as
+// a bump (speed above NK_BUMP_SPEED fell below NK_BUMP_RATIO of the previous
+// frame) and the pause after a contact (plus ping)
+#define NK_WALL_DIST      16.0
+#define NK_BUMP_SPEED     100.0
+#define NK_BUMP_RATIO     0.6
+#define NK_WALL_GRACE     0.5
+new Float:g_fNkSpeed[MAXP];
+new Float:g_fNkWallUntil[MAXP];
+new bool:g_bNkWall[MAXP];
 // View angle history (A = two frames ago, B = previous frame)
 new Float:g_fAngA[MAXP][2];
 new Float:g_fAngB[MAXP][2];
@@ -775,6 +962,13 @@ LogFile(const file[], const fmt[], any:...)
 {
     new msg[512];
     vformat(msg, charsmax(msg), fmt, 3);
+    // Cvar values and names come from the client: a line break in them
+    // would forge extra lines in the log.
+    for (new i = 0; msg[i]; i++)
+    {
+        if (msg[i] > 0 && msg[i] < ' ')
+            msg[i] = ' ';
+    }
     if (CVI(CV_CONSOLE))
     {
         log_to_file(file, "%s", msg);
@@ -907,12 +1101,16 @@ BuildReason(flag, const detail[], out[], len)
     new j = 0;
     for (new i = 0; why[i]; i++)
     {
-        if (why[i] == '"' || why[i] == 39)
+        if (why[i] == '"' || why[i] == 39 || why[i] == '\')
             continue;
         if (why[i] == ';')
             why[j++] = ',';
-        else if (why[i] < ' ')
+        else if (why[i] > 0 && why[i] < ' ')
             why[j++] = ' ';
+        else if (why[i] < 0 || why[i] > '~')
+            why[j++] = '?';
+        else if (why[i] == '/' && why[i + 1] == '/')
+            why[j++] = '|';
         else
             why[j++] = why[i];
     }
@@ -1194,7 +1392,8 @@ Float:ConfidenceMult(pct, percent)
     return m;
 }
 // Ratio based detection: fires when the hit rate of a stream is too high.
-bool:CheckStreamFlag(id, st, flag, need, percent, const what[], Float:window = 0.0, verify = -1)
+// scale = false: the VL is not raised by the confidence multiplier.
+bool:CheckStreamFlag(id, st, flag, need, percent, const what[], Float:window = 0.0, verify = -1, bool:scale = true)
 {
     if (window <= 0.0)
         window = CVF(CV_WINDOW);
@@ -1204,7 +1403,7 @@ bool:CheckStreamFlag(id, st, flag, need, percent, const what[], Float:window = 0
     new detail[160];
     formatex(detail, charsmax(detail), "%s: %d/%d (%d%%) in %.0f sec", what, hits, total, pct, window);
     ClearStream(id, st);
-    new Float:mult = ConfidenceMult(pct, percent);
+    new Float:mult = scale ? ConfidenceMult(pct, percent) : 1.0;
     if (verify >= 0)
         StartVerify(id, verify, detail, mult);
     else
@@ -1246,38 +1445,77 @@ StartVerify(id, kind, const detail[], Float:mult)
     copy(g_szVerifyDetail[id][kind], charsmax(g_szVerifyDetail[][]), detail);
     g_fVerifyMult[id][kind]    = mult;
     g_bVerifyChanged[id][kind] = false;
+    g_iVerifyTry[id][kind]     = 0;
+    SendVerifyQueries(id, kind, false);
+}
+// Sends the settings re-check queries; withTrap adds a fake cvar query after
+// them, its answer proves that the client handled the re-check queries too.
+SendVerifyQueries(id, kind, bool:withTrap)
+{
     new first = g_iVerifyFirst[kind];
     new last  = g_iVerifyLast[kind];
-    new param[2];
-    param[1] = kind + 1;
     g_iVerifyLeft[id][kind] = last - first + 1;
     for (new c = first; c <= last; c++)
-    {
-        param[0] = c;
-        query_client_cvar(id, g_szClientCvars[c], "cb_ClientCvar", 2, param);
-    }
+        SendQuery(id, g_szClientCvars[c], "cb_ClientCvar", c, kind + 1, -1);
+    // Serial of the last re-check query: an answer to anything sent later
+    // (the trap below, a regular check) proves the re-check was handled.
+    g_iVerifySerial[id][kind] = g_iQSerial[id] - 1;
+    if (withTrap)
+        SendTrap(id, -1);
     new taskid = TASK_VERIFY + kind * MAXP + id;
     remove_task(taskid);
     set_task(VERIFY_TIMEOUT, "task_VerifyTimeout", taskid);
 }
-FinishVerify(id, kind)
+FinishVerify(id, kind, const note[] = "settings verified")
 {
     remove_task(TASK_VERIFY + kind * MAXP + id);
+    g_iVerifyLeft[id][kind] = 0;
     new flag = g_iVerifyFlag[kind];
     if (g_bVerifyChanged[id][kind])
     {
         if (CVI(CV_LOG_WARN))
             LogLine(id, "[Verify]", "client settings changed, detection cancelled");
         ClearStream(id, g_iVerifyStream[kind]);
+        SettingsCancelled(id, flag);
         return;
     }
     new detail[288];
-    formatex(detail, charsmax(detail), "%s, settings verified", g_szVerifyDetail[id][kind]);
+    formatex(detail, charsmax(detail), "%s, %s", g_szVerifyDetail[id][kind], note);
     if (kind == VERIFY_SILENT)
         Punish(id, flag, detail);
     else
         AddViolation(id, flag, detail, 0.0, g_fVerifyMult[id][kind]);
 }
+// A detection was cancelled because the client reported other settings.
+// An honest player changes settings now and then; a client that reports a
+// new value on every re-check cancels every detection (#29).
+SettingsCancelled(id, flag)
+{
+    if (!CVI(CV_SETTINGS))
+        return;
+    new Float:now = get_gametime();
+    new Float:window = CVF(CV_SETTINGS_WINDOW);
+    if (g_iSetCancel[id] == 0 || now - g_fSetCancelStart[id] > window)
+    {
+        g_iSetCancel[id]      = 0;
+        g_fSetCancelStart[id] = now;
+    }
+    g_iSetCancel[id]++;
+    new need = CVI(CV_SETTINGS_CANCELS);
+    if (need < 2)
+        need = 2;
+    if (g_iSetCancel[id] < need)
+        return;
+    new detail[160];
+    formatex(detail, charsmax(detail), "settings changed on %d re-checks in %.0f sec (last: Detect #%d %s cancelled)",
+        g_iSetCancel[id], now - g_fSetCancelStart[id], flag, g_szDetectName[flag]);
+    g_iSetCancel[id] = 0;
+    AddViolation(id, DETECT_SETTINGS, detail, 0.0);
+}
+// No (full) answer to the re-check. Answers come in order: if a query sent
+// after the re-check was answered, the re-check queries were dropped on
+// purpose and the detection is applied with the known settings. A client
+// that is silent as a whole gets one retry, then the detection is dropped.
 public task_VerifyTimeout(taskid)
 {
     new rest = taskid - TASK_VERIFY;
@@ -1287,8 +1525,27 @@ public task_VerifyTimeout(taskid)
         return;
     if (g_iVerifyLeft[id][kind] <= 0)
         return;
+    if (!is_user_connected(id) || g_bKicked[id])
+    {
+        g_iVerifyLeft[id][kind] = 0;
+        return;
+    }
+    new bool:lag = g_bLag[id] || g_bHitch;
+    if (CVI(CV_QUERY_SELECT) && g_bAnswered[id] && !lag && g_iQMaxAns[id] > g_iVerifySerial[id][kind])
+    {
+        if (CVI(CV_LOG_WARN))
+            LogLine(id, "[Verify]", "re-check queries dropped while later queries were answered, detection applied");
+        FinishVerify(id, kind, "re-check dropped by the client");
+        return;
+    }
+    if (g_bAnswered[id] && g_iVerifyTry[id][kind] < 1)
+    {
+        g_iVerifyTry[id][kind]++;
+        SendVerifyQueries(id, kind, true);
+        return;
+    }
     g_iVerifyLeft[id][kind] = 0;
-    if (is_user_connected(id) && CVI(CV_LOG_WARN))
+    if (CVI(CV_LOG_WARN))
         LogLine(id, "[Verify]", "no answer to settings re-check, detection dropped");
 }
 // Per-second statistics
@@ -1313,7 +1570,7 @@ SecStats(id, secs, speedLimit, Float:spinLimit, &speedBad, &spinBad, &pitchSum, 
         pitchSum += g_iSecPitch[id][s];
         if (g_fSecYaw[id][s] > spinLimit)
             spinBad++;
-        if (g_bSecLag[id][s] || g_iSecReal[id][s] <= 0)
+        if (g_bSecNet[id][s] || g_iSecReal[id][s] <= 0)
             continue;
         norm = g_iSecMsec[id][s] * 1000 / g_iSecReal[id][s];
         if (norm > maxMsec)
@@ -1351,6 +1608,48 @@ FpsStats(id, secs, fpsMax, &bad, &maxFps)
             maxFps = fps;
         if (fps > fpsMax)
             bad++;
+    }
+}
+// Fakelag, slow game time and view roll over the last secs seconds. Only
+// seconds the player was alive the whole time are used; fakelag ignores
+// seconds with loss / server hitch, slowmo also seconds with ping jitter.
+//   lagBad  - seconds with fewer than pps packets at minFps+ usercmds
+//   slowBad - seconds where usercmds carry less than slowRatio of real time
+NetStats(id, secs, pps, minFps, Float:slowRatio, slowFrames, &lagBad, &slowBad, &rollSum, &minPackets, &Float:minRatio)
+{
+    lagBad     = 0;
+    slowBad    = 0;
+    rollSum    = 0;
+    minPackets = 0;
+    minRatio   = 0.0;
+    if (secs > SEC_RING)
+        secs = SEC_RING;
+    new s;
+    new Float:r;
+    for (new i = 1; i <= secs; i++)
+    {
+        s = (g_iSecHead[id] - i + SEC_RING) % SEC_RING;
+        if (!g_bSecAlive[id][s])
+            continue;
+        rollSum += g_iSecRoll[id][s];
+        if (!g_bSecFull[id][s] || g_iSecReal[id][s] < 500)
+            continue;
+        if (!g_bSecLoss[id][s] && g_iSecFrames[id][s] >= minFps && g_iSecPackets[id][s] < pps)
+        {
+            if (lagBad == 0 || g_iSecPackets[id][s] < minPackets)
+                minPackets = g_iSecPackets[id][s];
+            lagBad++;
+        }
+        if (!g_bSecNet[id][s] && g_iSecFrames[id][s] >= slowFrames)
+        {
+            r = float(g_iSecMsec[id][s]) / float(g_iSecReal[id][s]);
+            if (r < slowRatio)
+            {
+                if (slowBad == 0 || r < minRatio)
+                    minRatio = r;
+                slowBad++;
+            }
+        }
     }
 }
 // Plugin forwards
@@ -1529,6 +1828,37 @@ public plugin_init()
     RegCvar(CV_AUTOSTOP_COUNT,        "ac_autostop_count",        "10");
     RegCvar(CV_AUTOSTOP_WINDOW,       "ac_autostop_window",       "60.0");
     RegCvar(CV_AUTOSTOP_VL,           "ac_autostop_vl",           "60");
+    // Lag tolerance of the speed / slowmo / fakelag checks: ping change per
+    // second that counts as lag (0 = a ping above ac_lag_ping counts, old)
+    RegCvar(CV_LAG_JITTER,            "ac_lag_jitter",            "60");
+    // Mouse step with m_filter 1 (half step); 0 = not checked (old)
+    RegCvar(CV_GCD_FILTER,            "ac_gcd_filter",            "1");
+    // Selective query blocking
+    RegCvar(CV_QUERY_SELECT,          "ac_query_select",          "1");
+    RegCvar(CV_QUERY_SELECT_CHECKS,   "ac_query_select_checks",   "3");
+    RegCvar(CV_QUERY_SELECT_VL,       "ac_query_select_vl",       "50");
+    // Fakelag (choked packets)
+    RegCvar(CV_FAKELAG,               "ac_fakelag",               "1");
+    RegCvar(CV_FAKELAG_PPS,           "ac_fakelag_pps",           "8");
+    RegCvar(CV_FAKELAG_FPS,           "ac_fakelag_fps",           "60");
+    RegCvar(CV_FAKELAG_SECS,          "ac_fakelag_secs",          "6");
+    RegCvar(CV_FAKELAG_VL,            "ac_fakelag_vl",            "40");
+    // Slow game time (airstuck / slow motion)
+    RegCvar(CV_SLOWMO,                "ac_slowmo",                "1");
+    RegCvar(CV_SLOWMO_RATIO,          "ac_slowmo_ratio",          "0.6");
+    RegCvar(CV_SLOWMO_FRAMES,         "ac_slowmo_frames",         "20");
+    RegCvar(CV_SLOWMO_SECS,           "ac_slowmo_secs",           "3");
+    RegCvar(CV_SLOWMO_VL,             "ac_slowmo_vl",             "60");
+    // View roll (anti-aim)
+    RegCvar(CV_ROLL,                  "ac_roll",                  "1");
+    RegCvar(CV_ROLL_LIMIT,            "ac_roll_limit",            "45.0");
+    RegCvar(CV_ROLL_WARNS,            "ac_roll_warns",            "30");
+    RegCvar(CV_ROLL_VL,               "ac_roll_vl",               "60");
+    // Settings changed on every re-check
+    RegCvar(CV_SETTINGS,              "ac_settings",              "1");
+    RegCvar(CV_SETTINGS_CANCELS,      "ac_settings_cancels",      "3");
+    RegCvar(CV_SETTINGS_WINDOW,       "ac_settings_window",       "600.0");
+    RegCvar(CV_SETTINGS_VL,           "ac_settings_vl",           "30");
     // Punishment
     RegCvar(CV_PUNISH,                "ac_punish",                "1");
     RegCvar(CV_BAN_TIME,              "ac_ban_time",              "1440");
@@ -1554,6 +1884,11 @@ public plugin_init()
     g_iWeightCv[DETECT_SMOOTH]     = CV_SMOOTH_VL;
     g_iWeightCv[DETECT_HEADSHOT]   = CV_HS_VL;
     g_iWeightCv[DETECT_AUTOSTOP]   = CV_AUTOSTOP_VL;
+    g_iWeightCv[DETECT_QUERY_SELECT] = CV_QUERY_SELECT_VL;
+    g_iWeightCv[DETECT_FAKELAG]    = CV_FAKELAG_VL;
+    g_iWeightCv[DETECT_SLOWMO]     = CV_SLOWMO_VL;
+    g_iWeightCv[DETECT_ROLL]       = CV_ROLL_VL;
+    g_iWeightCv[DETECT_SETTINGS]   = CV_SETTINGS_VL;
     register_concmd("amx_acstats", "cmd_Stats", ADMIN_BAN, "[name|#userid] - without argument lists all players");
     register_concmd("amx_acdebug", "cmd_Debug", ADMIN_RCON, "<name|#userid> [seconds]");
     register_concmd("amx_acreset", "cmd_Reset", ADMIN_RCON, "<name|#userid> - clear VL and samples");
@@ -1677,7 +2012,15 @@ ResetButtons(id)
         g_iBtnPendGround[id][b] = 0;
         g_iBtnPendAir[id][b]    = 0;
         g_iNkSign[id][b]        = 0;
+        g_iNkHeld[id][b]        = 0;
+        g_iNkIdleMs[id][b]      = 0;
+        g_iNkPend[id][b]        = 0;
     }
+    g_iNkBucketMs[id]   = 0;
+    g_iNkBadMs[id]      = 0;
+    g_fNkSpeed[id]      = 0.0;
+    g_fNkWallUntil[id]  = 0.0;
+    g_bNkWall[id]       = false;
     g_iGroundFrames[id] = 0;
     g_iGroundMs[id]     = 0;
     g_iAirMs[id]        = 0;
@@ -1731,6 +2074,26 @@ ResetPlayer(id)
     g_bAnswered[id]     = false;
     g_bNeverLogged[id]  = false;
     g_szKickReason[id][0] = 0;
+    g_iQSerial[id]      = 0;
+    g_iQMaxAns[id]      = -1;
+    g_iSlotCount[id]    = 0;
+    g_bCheckEval[id]    = true;
+    g_iSelMaxMiss[id]   = 0;
+    g_bUnknownLogged[id] = false;
+    for (new q = 0; q < QSLOTS; q++)
+    {
+        g_iIdentMiss[id][q] = 0;
+        g_bSlotSent[id][q]  = false;
+        g_bSlotAns[id][q]   = false;
+    }
+    g_iSetCancel[id]      = 0;
+    g_fSetCancelStart[id] = 0.0;
+    g_iPackets[id]        = 0;
+    g_fLastCmdTime[id]    = 0.0;
+    g_bDeadSec[id]        = true;
+    g_iRollCount[id]      = 0;
+    g_fLastBadRoll[id]    = 0.0;
+    g_iPrevPing[id]       = 0;
     for (new c = 0; c < CL_TOTAL; c++)
         g_fCl[id][c] = g_fClientDefault[c];
     for (new k = 0; k < VERIFY_KINDS; k++)
@@ -1739,6 +2102,8 @@ ResetPlayer(id)
         g_bVerifyChanged[id][k] = false;
         g_fVerifyMult[id][k]    = 1.0;
         g_szVerifyDetail[id][k][0] = 0;
+        g_iVerifySerial[id][k]  = -1;
+        g_iVerifyTry[id][k]     = 0;
         remove_task(TASK_VERIFY + k * MAXP + id);
     }
     ResetButtons(id);
@@ -1793,6 +2158,11 @@ ResetPlayer(id)
         g_iSecPitch[id][s]  = 0;
         g_bSecAlive[id][s]  = false;
         g_bSecLag[id][s]    = false;
+        g_bSecNet[id][s]    = false;
+        g_bSecLoss[id][s]   = false;
+        g_bSecFull[id][s]   = false;
+        g_iSecPackets[id][s] = 0;
+        g_iSecRoll[id][s]   = 0;
     }
     g_iSecHead[id] = 0;
     for (new st = 0; st < STREAMS; st++)
@@ -1801,7 +2171,7 @@ ResetPlayer(id)
 // Logs the highest VL the player reached during the session.
 LogSession(id)
 {
-    new line[192], len;
+    new line[320], len;
     new bool:found = false;
     len = formatex(line, charsmax(line), "max VL:");
     for (new f = 1; f < DETECT_TOTAL; f++)
@@ -1947,6 +2317,7 @@ public task_CvarCheck(taskid)
     if (g_fFirstQuery[id] <= 0.0)
         g_fFirstQuery[id] = get_gametime();
     BeginQueryWait(id);
+    StartCheckSlots(id);
     g_iQueryPos[id] = 0;
     SendQueryBatch(id);
     new batch = QueryBatch();
@@ -1978,6 +2349,116 @@ public task_QuerySend(taskid)
     }
     SendQueryBatch(id);
 }
+// Sends one cvar query. Every query carries [p0, p1, serial, slot]: the
+// serial orders the answers (the client answers in the order it received
+// the queries), slot is the position in the current full check (-1 = not a
+// part of it). Returns false when the query could not be sent.
+bool:SendQuery(id, const cvar[], const handler[], p0, p1, slot)
+{
+    new param[4];
+    param[0] = p0;
+    param[1] = p1;
+    param[2] = g_iQSerial[id];
+    param[3] = slot;
+    new bool:inCheck = (slot >= 0 && slot < QSLOTS);
+    if (inCheck)
+    {
+        g_iSlotSerial[id][slot] = g_iQSerial[id];
+        g_fSlotTime[id][slot]   = get_gametime();
+    }
+    g_iQSerial[id]++;
+    if (!query_client_cvar(id, cvar, handler, 4, param))
+    {
+        g_bQueryLag[id] = true;
+        return false;
+    }
+    if (inCheck)
+        g_bSlotSent[id][slot] = true;
+    return true;
+}
+// A random cvar name that cannot exist: an honest client answers
+// "Bad CVAR request", a client that answers everything gives a value.
+SendTrap(id, slot)
+{
+    new fake[16];
+    new len = random_num(8, 12);
+    fake[0] = 'a' + random_num(0, 25);
+    for (new k = 1; k < len; k++)
+        fake[k] = (random_num(0, 3) == 0) ? ('0' + random_num(0, 9)) : ('a' + random_num(0, 25));
+    fake[len] = 0;
+    SendQuery(id, fake, "cb_Trap", 0, 0, slot);
+}
+// Prepares the slots of a full check. The order is shuffled every check, so
+// the trap cvar is not always the last one and a client that drops queries
+// at a fixed position (flood protection) does not drop the same cvar again.
+StartCheckSlots(id)
+{
+    new total = QueryCount();
+    if (total > QSLOTS)
+        total = QSLOTS;
+    g_iSlotCount[id] = total;
+    g_bCheckEval[id] = false;
+    for (new i = 0; i < total; i++)
+    {
+        g_iSlotIdent[id][i]  = i;
+        g_iSlotSerial[id][i] = -1;
+        g_bSlotSent[id][i]   = false;
+        g_bSlotAns[id][i]    = false;
+    }
+    new j, tmp;
+    for (new i = total - 1; i > 0; i--)
+    {
+        j   = random_num(0, i);
+        tmp = g_iSlotIdent[id][i];
+        g_iSlotIdent[id][i] = g_iSlotIdent[id][j];
+        g_iSlotIdent[id][j] = tmp;
+    }
+}
+// Ident of a query: cheat cvars, protected cvars, settings cvars, trap.
+TrapIdent()
+{
+    return CVI(CV_TRAP) ? (g_iCheatCount + g_iProtCount + CL_TOTAL) : -1;
+}
+SendIdent(id, ident, slot)
+{
+    if (ident < g_iCheatCount)
+    {
+        SendQuery(id, g_szCheatCvars[ident], "cb_CheatCvar", ident, 0, slot);
+        return;
+    }
+    new i = ident - g_iCheatCount;
+    if (i < g_iProtCount)
+    {
+        SendQuery(id, g_szProtCvars[i], "cb_ProtCvar", i, 0, slot);
+        return;
+    }
+    i -= g_iProtCount;
+    if (i < CL_TOTAL)
+    {
+        SendQuery(id, g_szClientCvars[i], "cb_ClientCvar", i, 0, slot);
+        return;
+    }
+    SendTrap(id, slot);
+}
+IdentName(ident, out[], len)
+{
+    if (ident < g_iCheatCount)
+    {
+        copy(out, len, g_szCheatCvars[ident]);
+        return;
+    }
+    new i = ident - g_iCheatCount;
+    if (i < g_iProtCount)
+    {
+        copy(out, len, g_szProtCvars[i]);
+        return;
+    }
+    i -= g_iProtCount;
+    if (i < CL_TOTAL)
+        copy(out, len, g_szClientCvars[i]);
+    else
+        copy(out, len, "<random trap cvar>");
+}
 // Sends the next batch of queries of the current check; after the last
 // batch the no-answer timeout is started.
 SendQueryBatch(id)
@@ -1985,47 +2466,14 @@ SendQueryBatch(id)
     new pos = g_iQueryPos[id];
     if (pos < 0)
         return;
-    new total = QueryCount();
+    new total = g_iSlotCount[id];
     new batch = QueryBatch();
-    new param[2], i, sent = 0;
+    new sent = 0;
     while (sent < batch && pos < total)
     {
-        i = pos;
+        SendIdent(id, g_iSlotIdent[id][pos], pos);
         pos++;
         sent++;
-        param[1] = 0;
-        if (i < g_iCheatCount)
-        {
-            param[0] = i;
-            if (!query_client_cvar(id, g_szCheatCvars[i], "cb_CheatCvar", 2, param))
-                g_bQueryLag[id] = true;
-            continue;
-        }
-        i -= g_iCheatCount;
-        if (i < g_iProtCount)
-        {
-            param[0] = i;
-            if (!query_client_cvar(id, g_szProtCvars[i], "cb_ProtCvar", 2, param))
-                g_bQueryLag[id] = true;
-            continue;
-        }
-        i -= g_iProtCount;
-        if (i < CL_TOTAL)
-        {
-            param[0] = i;
-            if (!query_client_cvar(id, g_szClientCvars[i], "cb_ClientCvar", 2, param))
-                g_bQueryLag[id] = true;
-            continue;
-        }
-        new fake[16];
-        new len = random_num(8, 12);
-        fake[0] = 'a' + random_num(0, 25);
-        for (new k = 1; k < len; k++)
-            fake[k] = (random_num(0, 3) == 0) ? ('0' + random_num(0, 9)) : ('a' + random_num(0, 25));
-        fake[len] = 0;
-        param[0] = 0;
-        if (!query_client_cvar(id, fake, "cb_Trap", 2, param))
-            g_bQueryLag[id] = true;
     }
     if (pos < total)
     {
@@ -2065,6 +2513,25 @@ MarkAnswer(id)
         g_iSrvAnswered++;
     }
 }
+// Common part of every answer: records the serial and the slot. The cvar
+// name of an answer is sent by the client; an honest client repeats the
+// name of the query, a forged reply may not (#15). Returns false then.
+bool:OnAnswer(id, const cvar[], const expected[], const param[])
+{
+    MarkAnswer(id);
+    new serial = param[2];
+    new slot   = param[3];
+    if (serial > g_iQMaxAns[id] && serial < g_iQSerial[id])
+        g_iQMaxAns[id] = serial;
+    if (slot >= 0 && slot < g_iSlotCount[id] && g_iSlotSerial[id][slot] == serial)
+        g_bSlotAns[id][slot] = true;
+    if (!expected[0] || equali(cvar, expected) || !CVI(CV_TRAP) || g_bKicked[id])
+        return true;
+    new detail[160];
+    formatex(detail, charsmax(detail), "forged cvar answer: asked ^"%s^", answer for ^"%s^"", expected, cvar);
+    Punish(id, DETECT_TRAP, detail);
+    return false;
+}
 // After a check without answers: a pause without any queries, then one
 // light probe query.
 ScheduleProbe(id)
@@ -2080,26 +2547,31 @@ public task_Probe(taskid)
         return;
     remove_task(id + TASK_QUERY);
     BeginQueryWait(id);
-    new param[2];
-    if (!query_client_cvar(id, QUERY_PROBE, "cb_Probe", 2, param))
-        g_bQueryLag[id] = true;
+    SendQuery(id, QUERY_PROBE, "cb_Probe", 0, 0, -1);
     ArmQueryTimeout(id);
 }
 public cb_Probe(id, const cvar[], const value[], const param[])
 {
     if (is_user_connected(id))
-        MarkAnswer(id);
+        OnAnswer(id, cvar, QUERY_PROBE, param);
 }
 // A cvar that exists only in cheats was answered.
 public cb_CheatCvar(id, const cvar[], const value[], const param[])
 {
     if (!is_user_connected(id))
         return;
-    MarkAnswer(id);
+    new idx = param[0];
+    if (idx < 0 || idx >= g_iCheatCount)
+    {
+        MarkAnswer(id);
+        return;
+    }
+    if (!OnAnswer(id, cvar, g_szCheatCvars[idx], param))
+        return;
     if (g_bKicked[id] || equal(value, "Bad CVAR request"))
         return;
     new detail[128];
-    formatex(detail, charsmax(detail), "cheat cvar ^"%s^" = ^"%s^"", cvar, value);
+    formatex(detail, charsmax(detail), "cheat cvar ^"%s^" = ^"%s^"", g_szCheatCvars[idx], value);
     Punish(id, DETECT_CHEAT_CVAR, detail);
 }
 // A protected cvar must keep its allowed value.
@@ -2107,16 +2579,20 @@ public cb_ProtCvar(id, const cvar[], const value[], const param[])
 {
     if (!is_user_connected(id))
         return;
-    MarkAnswer(id);
-    if (g_bKicked[id] || equal(value, "Bad CVAR request"))
-        return;
     new idx = param[0];
     if (idx < 0 || idx >= g_iProtCount)
+    {
+        MarkAnswer(id);
+        return;
+    }
+    if (!OnAnswer(id, cvar, g_szProtCvars[idx], param))
+        return;
+    if (g_bKicked[id] || equal(value, "Bad CVAR request"))
         return;
     if (floatabs(floatstr(value) - g_fProtAllowed[idx]) > 0.001)
     {
         new detail[128];
-        formatex(detail, charsmax(detail), "%s = ^"%s^" (allowed %.1f)", cvar, value, g_fProtAllowed[idx]);
+        formatex(detail, charsmax(detail), "%s = ^"%s^" (allowed %.1f)", g_szProtCvars[idx], value, g_fProtAllowed[idx]);
         Punish(id, DETECT_BAD_VALUE, detail);
     }
 }
@@ -2125,10 +2601,14 @@ public cb_ClientCvar(id, const cvar[], const value[], const param[])
 {
     if (!is_user_connected(id))
         return;
-    MarkAnswer(id);
     new idx  = param[0];
     new kind = param[1] - 1;
     if (idx < 0 || idx >= CL_TOTAL)
+    {
+        MarkAnswer(id);
+        return;
+    }
+    if (!OnAnswer(id, cvar, g_szClientCvars[idx], param))
         return;
     if (equal(value, "Bad CVAR request"))
     {
@@ -2173,7 +2653,7 @@ public cb_Trap(id, const cvar[], const value[], const param[])
 {
     if (!is_user_connected(id))
         return;
-    MarkAnswer(id);
+    OnAnswer(id, cvar, "", param);
     if (g_bKicked[id] || equal(value, "Bad CVAR request"))
         return;
     new detail[128];
@@ -2190,6 +2670,14 @@ public task_QueryTimeout(taskid)
     new id = taskid - TASK_QUERY;
     if (!is_user_connected(id) || g_bKicked[id])
         return;
+    if (!g_bCheckEval[id] && g_iQueryPos[id] < 0)
+    {
+        g_bCheckEval[id] = true;
+        if (CVI(CV_QUERY_SELECT) && !g_bQueryLag[id] && !g_bLag[id] && !g_bHitch)
+            CheckSelective(id);
+        if (g_bKicked[id])
+            return;
+    }
     if (g_iAnswerSeq[id] != g_iQuerySeq[id])
     {
         g_iQueryFails[id] = 0;
@@ -2246,6 +2734,110 @@ public task_QueryTimeout(taskid)
     if (!Punish(id, DETECT_NO_QUERY, detail))
         g_iQueryFails[id] = 0;
 }
+// Selective query blocking (#25). The client answers queries in the order
+// they were sent, so a query without an answer, followed (within SEL_NEAR
+// seconds of the same check) by an answered one, was dropped on purpose.
+// A cvar dropped like that in ac_query_select_checks checks in a row (it is
+// at a random position every check) is reported. A client that ignores
+// every unknown cvar (all cheat cvars and the trap) but answers the real
+// ones may be an old build: that is only logged unless ac_query_select 2.
+CheckSelective(id)
+{
+    new total     = g_iSlotCount[id];
+    new trapIdent = TrapIdent();
+    new missed[QSLOTS], nMissed = 0;
+    new unknownSent = 0, unknownLost = 0, realMiss = 0;
+    new bool:trapLost = false;
+    new ident, n;
+    new bool:near, bool:unknown;
+    for (new s = 0; s < total; s++)
+    {
+        if (!g_bSlotSent[id][s])
+            continue;
+        ident   = g_iSlotIdent[id][s];
+        unknown = (ident < g_iCheatCount || ident == trapIdent);
+        if (unknown)
+            unknownSent++;
+        if (g_bSlotAns[id][s])
+        {
+            g_iIdentMiss[id][ident] = 0;
+            continue;
+        }
+        if (unknown)
+            unknownLost++;
+        if (ident == trapIdent)
+            trapLost = true;
+        near = false;
+        for (n = s + 1; n < total; n++)
+        {
+            if (!g_bSlotSent[id][n])
+                continue;
+            if (g_fSlotTime[id][n] - g_fSlotTime[id][s] > SEL_NEAR)
+                break;
+            if (g_bSlotAns[id][n])
+            {
+                near = true;
+                break;
+            }
+        }
+        if (!near)
+            continue;
+        missed[nMissed++] = s;
+        if (!unknown)
+            realMiss++;
+    }
+    if (nMissed == 0)
+        return;
+    new name[40], detail[192];
+    if (realMiss == 0 && (trapLost || trapIdent < 0) && unknownLost == unknownSent && CVI(CV_QUERY_SELECT) < 2)
+    {
+        if (!g_bUnknownLogged[id])
+        {
+            g_bUnknownLogged[id] = true;
+            LogLine(id, "[Query]", "client does not answer queries for unknown cvars (old build or a cheat hiding its cvars), ac_query_select 2 to punish");
+            NotifyAdmins(id, "ignores queries for unknown cvars, Detect #%d (%s) not applied", DETECT_QUERY_SELECT, g_szDetectName[DETECT_QUERY_SELECT]);
+        }
+        return;
+    }
+    new need = CVI(CV_QUERY_SELECT_CHECKS);
+    if (need < 2)
+        need = 2;
+    new worst = -1, worstMiss = 0;
+    for (new i = 0; i < nMissed; i++)
+    {
+        ident = g_iSlotIdent[id][missed[i]];
+        g_iIdentMiss[id][ident]++;
+        if (g_iIdentMiss[id][ident] > worstMiss)
+        {
+            worstMiss = g_iIdentMiss[id][ident];
+            worst     = ident;
+        }
+    }
+    if (worstMiss > g_iSelMaxMiss[id])
+        g_iSelMaxMiss[id] = worstMiss;
+    IdentName(worst, name, charsmax(name));
+    if (CVI(CV_LOG_WARN))
+    {
+        formatex(detail, charsmax(detail), "%d queries dropped while the next ones were answered, worst ^"%s^" %d/%d checks",
+            nMissed, name, worstMiss, need);
+        LogLine(id, "[Query]", detail);
+    }
+    if (worstMiss < need)
+        return;
+    new count = 0;
+    for (new i = 0; i < nMissed; i++)
+    {
+        ident = g_iSlotIdent[id][missed[i]];
+        if (g_iIdentMiss[id][ident] >= need)
+        {
+            g_iIdentMiss[id][ident] = 0;
+            count++;
+        }
+    }
+    formatex(detail, charsmax(detail), "selective query blocking: no answer to ^"%s^"%s in %d checks in a row, other queries answered",
+        name, (count > 1) ? " and others" : "", worstMiss);
+    AddViolation(id, DETECT_QUERY_SELECT, detail, 0.0);
+}
 ServerQueryWarning(id)
 {
     if (g_bSrvWarned)
@@ -2257,6 +2849,9 @@ ServerQueryWarning(id)
 }
 public inconsistent_file(id, const filename[], reason[64])
 {
+    // Called for every inconsistent file: punish (and log) only once.
+    if (g_bKicked[id])
+        return PLUGIN_CONTINUE;
     new detail[128], prefix[24];
     formatex(detail, charsmax(detail), "inconsistent file: %s", filename);
     new mode = CVI(CV_PUNISH);
@@ -2271,6 +2866,7 @@ public inconsistent_file(id, const filename[], reason[64])
     formatex(prefix, charsmax(prefix), ban ? "[Ban #%d]" : "[Detect #%d]", DETECT_FILE);
     LogLine(id, prefix, detail);
     NotifyKick(id, DETECT_FILE, ban);
+    SaveVL(id);
     BuildReason(DETECT_FILE, detail, reason, 63);
     if (ban)
         BanPlayer(id, DETECT_FILE, reason);
@@ -2530,7 +3126,8 @@ MoveSign(Float:v)
     return 0;
 }
 // One move axis of CheckNoKeys:
-//   0 = no move, 1 = backed by a key, 2 = held over, 3 = move without keys.
+//   0 = no move, 1 = backed by a key, 2 = held over, 3 = move without keys,
+//   4 = a single frame without a key in a new direction (not counted).
 // "Held over" is a move with the same direction as the last key that was
 // really held on this axis. The client produces it when the key state is
 // frozen while the ESC menu / console is open: the move keeps its old value
@@ -2538,30 +3135,99 @@ MoveSign(Float:v)
 // closed until the key is pressed again. Cheats that move without keys
 // (auto strafe, move bots) change the direction on their own, so a new
 // direction without a key is still reported.
-NoKeysAxis(id, axis, dir, bool:keyed, bool:still)
+// A held-over move does not always run without a break: it is cancelled for
+// a moment by the opposite key or a zero frame and then comes back, while
+// the player is just carried along (moves "by inertia") without pressing
+// anything. So the held-over direction is kept (g_iNkHeld) also when another
+// key of the axis is pressed, and a stop ends it only after NK_RELEASE_MS of
+// usercmd time with no move and no key on the axis.
+// A key pressed and released inside one client frame gives a part of the
+// move (CL_KeyState 0.25) while its key bit is already cleared. Such a frame
+// is alone: the next one has no move, a key or the held-over move again. So
+// the first frame in a new direction without a key is only remembered
+// (g_iNkPend, state 4) and does not end the held-over state; a second frame
+// without a key right after it (same or other direction) is a real move
+// without keys, and so is every following one until a key / stop comes.
+// pressed = any key of this axis is held (either direction).
+NoKeysAxis(id, axis, dir, bool:keyed, bool:pressed, bool:still, msec)
 {
+    new pend = g_iNkPend[id][axis];
+    g_iNkPend[id][axis] = 0;
     if (dir == 0)
     {
-        // A stopped move ends the held-over state, unless the view is frozen
-        // (menu open): then the client may resume the old move later.
-        if (!still)
-            g_iNkSign[id][axis] = 0;
+        // A stopped move ends the held-over state only after a real pause,
+        // not while the view is frozen (menu open) and not while a key of
+        // this axis is held (opposite key cancelling the held-over move).
+        if (pressed)
+            g_iNkIdleMs[id][axis] = 0;
+        else if (!still)
+        {
+            g_iNkIdleMs[id][axis] += msec;
+            if (g_iNkIdleMs[id][axis] >= NK_RELEASE_MS)
+            {
+                g_iNkSign[id][axis] = 0;
+                g_iNkHeld[id][axis] = 0;
+            }
+        }
         return 0;
     }
+    g_iNkIdleMs[id][axis] = 0;
     if (keyed)
     {
         g_iNkSign[id][axis] = dir;
         return 1;
     }
-    if (dir == g_iNkSign[id][axis])
+    if (dir == g_iNkSign[id][axis] || dir == g_iNkHeld[id][axis])
+    {
+        g_iNkHeld[id][axis] = dir;
         return 2;
+    }
+    // A new direction without a key. The first frame may be a key tap.
+    g_iNkPend[id][axis] = dir;
+    if (pend == 0)
+        return 4;
+    // Not a tap and not a held-over move.
     g_iNkSign[id][axis] = 0;
+    g_iNkHeld[id][axis] = 0;
     return 3;
+}
+// Hull trace of NK_WALL_DIST units from the player along (dx, dy): true when
+// it hits a wall / player or the player is stuck in a solid.
+bool:NkTraceBlocked(id, Float:dx, Float:dy)
+{
+    new Float:len = floatsqroot(dx * dx + dy * dy);
+    if (len < 1.0)
+        return false;
+    new Float:start[3], Float:end[3];
+    pev(id, pev_origin, start);
+    end[0] = start[0] + dx / len * NK_WALL_DIST;
+    end[1] = start[1] + dy / len * NK_WALL_DIST;
+    end[2] = start[2];
+    new hull = (pev(id, pev_flags) & FL_DUCKING) ? HULL_HEAD : HULL_HUMAN;
+    engfunc(EngFunc_TraceHull, start, end, DONT_IGNORE_MONSTERS, hull, id, 0);
+    if (get_tr2(0, TR_AllSolid) || get_tr2(0, TR_StartSolid))
+        return true;
+    new Float:frac;
+    get_tr2(0, TR_flFraction, frac);
+    return (frac < 1.0);
+}
+// True when the player is blocked by a wall or another player in the
+// direction of the move (view yaw + fmove / smove) or of the velocity.
+bool:NkTouchWall(id, Float:fmove, Float:smove, Float:yaw)
+{
+    new Float:cy = floatcos(yaw, degrees);
+    new Float:sy = floatsin(yaw, degrees);
+    // forward = (cy, sy), right = (sy, -cy)
+    if (NkTraceBlocked(id, cy * fmove + sy * smove, sy * fmove - cy * smove))
+        return true;
+    new Float:vel[3];
+    pev(id, pev_velocity, vel);
+    return NkTraceBlocked(id, vel[0], vel[1]);
 }
 // Move values without the matching buttons. Called for every usercmd so
 // the held-over state is kept up to date; doCount = false only tracks.
 // still = view angles did not change since the previous usercmd.
-CheckNoKeys(id, Float:fmove, Float:smove, buttons, bool:still, bool:doCount)
+CheckNoKeys(id, Float:fmove, Float:smove, buttons, msec, bool:still, bool:doCount, Float:yaw, Float:now)
 {
     new sSign = MoveSign(smove);
     new fSign = MoveSign(fmove);
@@ -2574,22 +3240,61 @@ CheckNoKeys(id, Float:fmove, Float:smove, buttons, bool:still, bool:doCount)
         fKey = (buttons & IN_FORWARD) != 0;
     else
         fKey = (buttons & IN_BACK) != 0;
-    new sState = NoKeysAxis(id, NK_SIDE, sSign, sKey, still);
-    new fState = NoKeysAxis(id, NK_FWD, fSign, fKey, still);
+    new bool:sPressed = (buttons & (IN_MOVELEFT | IN_MOVERIGHT | IN_LEFT | IN_RIGHT)) != 0;
+    new bool:fPressed = (buttons & (IN_FORWARD | IN_BACK)) != 0;
+    new sState = NoKeysAxis(id, NK_SIDE, sSign, sKey, sPressed, still, msec);
+    new fState = NoKeysAxis(id, NK_FWD, fSign, fKey, fPressed, still, msec);
+    // Bump: a sharp loss of horizontal speed since the previous usercmd means
+    // the player ran / flew into a wall or another player.
+    new Float:vel[3];
+    pev(id, pev_velocity, vel);
+    new Float:speed = floatsqroot(vel[0] * vel[0] + vel[1] * vel[1]);
+    new Float:wallGrace = NK_WALL_GRACE + float(g_iPing[id]) / 1000.0;
+    if (g_fNkSpeed[id] > NK_BUMP_SPEED && speed < g_fNkSpeed[id] * NK_BUMP_RATIO)
+        g_fNkWallUntil[id] = now + wallGrace;
+    g_fNkSpeed[id] = speed;
+    g_bNkWall[id]  = false;
     if (!doCount)
         return;
     new bool:bad = (sState == 3 || fState == 3);
     // Frozen view: the mouse is not in the game (menu / console open), the
     // usercmd does not carry live input. Movement cheats turn the view.
-    if (bad && still)
+    // A frozen frame is a sample only when a key really backs the move.
+    if (still && (bad || (sState != 1 && fState != 1)))
         return;
-    // Only a held-over move (or no move at all): not a sample.
-    if (!bad && sState != 1 && fState != 1)
-        return;
-    PushEvent(id, ST_NOKEYS, bad);
+    // Wall / obstacle contact: a frame without keys is not counted while the
+    // player is blocked and for a short time after a contact or a bump. The
+    // (costly) trace is done for frames without keys only.
     if (bad)
+    {
+        if (NkTouchWall(id, fmove, smove, yaw))
+            g_fNkWallUntil[id] = now + wallGrace;
+        if (now <= g_fNkWallUntil[id])
+        {
+            g_bNkWall[id] = true;
+            return;
+        }
+    }
+    // Live frames without keys (coasting by inertia, held-over move) are
+    // clean samples too. Before, only keyed frames were clean, so while the
+    // player was carried by inertia with no keys pressed the stream got only
+    // bad samples: a few stray frames over the whole window reached
+    // ac_nokeys_percent and the player was punished.
+    // One sample is NK_BUCKET_MS of usercmd time, not one frame: the stream
+    // (RING samples) then covers the whole ac_window, and a short burst of
+    // frames without keys cannot fill it.
+    g_iNkBucketMs[id] += msec;
+    if (bad)
+        g_iNkBadMs[id] += msec;
+    if (g_iNkBucketMs[id] < NK_BUCKET_MS)
+        return;
+    new bool:badPart = (g_iNkBadMs[id] * 100 >= g_iNkBucketMs[id] * NK_BUCKET_BAD);
+    g_iNkBucketMs[id] = 0;
+    g_iNkBadMs[id]    = 0;
+    PushEvent(id, ST_NOKEYS, badPart);
+    if (badPart)
         CheckStreamFlag(id, ST_NOKEYS, DETECT_NOKEYS, CVI(CV_NOKEYS_SAMPLES), CVI(CV_NOKEYS_PERCENT),
-            "move without keys, frames");
+            "move without keys, 0.25 sec parts", 0.0, -1, false);
 }
 // Move vector that a keyboard cannot produce (rotated by a cheat).
 CheckVector(id, Float:fmove, Float:smove)
@@ -2819,13 +3524,22 @@ Float:GcdStep(id, buttons)
 {
     if (buttons & (IN_LEFT | IN_RIGHT))
         return 0.0;
-    if (g_fCl[id][CL_MFILTER] != 0.0 || g_fCl[id][CL_MACCEL] != 0.0)
+    // m_customaccel makes the turn non-linear: the step is unknown.
+    if (g_fCl[id][CL_MACCEL] != 0.0)
+        return 0.0;
+    new bool:filter = (g_fCl[id][CL_MFILTER] != 0.0);
+    if (filter && !CVI(CV_GCD_FILTER))
         return 0.0;
     new Float:fov;
     pev(id, pev_fov, fov);
     if (fov > 0.0 && fov < 89.0)
         return 0.0;
     new Float:step = g_fCl[id][CL_SENS] * floatabs(g_fCl[id][CL_MYAW]);
+    // m_filter averages the current and the previous mouse read, the counts
+    // become multiples of 0.5: half of the normal step. Reporting m_filter 1
+    // no longer switches the mouse step checks off.
+    if (filter)
+        step *= 0.5;
     if (step < GCD_MIN_STEP)
         return 0.0;
     return step;
@@ -3189,6 +3903,7 @@ public fw_CmdStart(id, uc_handle, seed)
     if (!is_user_alive(id))
     {
         g_bWasAlive[id] = false;
+        g_bDeadSec[id]  = true;
         return FMRES_IGNORED;
     }
     new msec      = get_uc(uc_handle, UC_Msec);
@@ -3227,13 +3942,26 @@ public fw_CmdStart(id, uc_handle, seed)
     g_iClock[id] += msec;
     g_iFrames[id]++;
     g_iFrameNo[id]++;
+    // Usercmds of one packet are run in the same server frame: a new game
+    // time means a new packet from the client.
+    if (now != g_fLastCmdTime[id])
+    {
+        g_fLastCmdTime[id] = now;
+        g_iPackets[id]++;
+    }
     new bool:grace = (now <= g_fGraceUntil[id]);
+    if (CVI(CV_ROLL) && !grace && floatabs(NormalizeAngle(angles[2])) > CVF(CV_ROLL_LIMIT))
+    {
+        g_iRollCount[id]++;
+        g_fLastBadRoll[id] = NormalizeAngle(angles[2]);
+    }
     new bool:hitView = HitView(id, buttons, now);
     new moveType = UpdateGround(id, msec);
     TrackButton(id, BTN_JUMP, buttons, moveType, msec);
     TrackButton(id, BTN_DUCK, buttons, moveType, msec);
     new bool:still = (g_iAngHist[id] > 0 && angles[0] == g_fAngB[id][0] && angles[1] == g_fAngB[id][1]);
-    CheckNoKeys(id, fmove, smove, buttons, still, moveType != MOVE_OTHER && CVI(CV_NOKEYS) != 0 && !grace);
+    CheckNoKeys(id, fmove, smove, buttons, msec, still, moveType != MOVE_OTHER && CVI(CV_NOKEYS) != 0 && !grace,
+        angles[1], now);
     if (moveType == MOVE_AIR)
     {
         if (CVI(CV_VECTOR) && !grace)
@@ -3299,8 +4027,9 @@ public fw_CmdStart(id, uc_handle, seed)
         new name[32], line[160];
         get_user_name(id, name, charsmax(name));
         FormatFrame(line, charsmax(line), moveType, msec, angles[0], angles[1], fmove, smove, buttons);
-        LogFile(DEBUG_FILE, "%s | %s dyaw=%.3f dpitch=%.3f aimerr=%.2f%s%s tgt=%d gf=%d", name, line, dyaw, dpitch,
-            (err >= AIM_NONE) ? -1.0 : err, onTarget ? " ON" : "", hitView ? " HIT" : "", target, g_iGroundFrames[id]);
+        LogFile(DEBUG_FILE, "%s | %s dyaw=%.3f dpitch=%.3f aimerr=%.2f%s%s%s tgt=%d gf=%d", name, line, dyaw, dpitch,
+            (err >= AIM_NONE) ? -1.0 : err, onTarget ? " ON" : "", hitView ? " HIT" : "", g_bNkWall[id] ? " WALL" : "",
+            target, g_iGroundFrames[id]);
     }
     g_iLastSideDir[id] = SideDir(smove);
     g_fAngA[id][0] = g_fAngB[id][0];
@@ -3347,9 +4076,11 @@ public task_SecondCheck()
     new minValid = secs - 3;
     if (minValid < 5)
         minValid = (secs < 5) ? secs : 5;
-    new players[32], num, id, ping, loss, s;
-    new speedBad, spinBad, pitchSum, maxMsec, sumMsec, sumReal, valid, fpsBad, maxFps;
-    new Float:avg;
+    new jitLimit        = CVI(CV_LAG_JITTER);
+    new players[32], num, id, ping, loss, s, jitter;
+    new speedBad, spinBad, pitchSum, maxMsec, sumMsec, sumReal, valid;
+    new lagBad, slowBad, rollSum, minPackets;
+    new Float:avg, Float:minRatio;
     new detail[160];
     get_players(players, num, "ch");
     for (new i = 0; i < num; i++)
@@ -3374,11 +4105,23 @@ public task_SecondCheck()
         g_iSecPitch[id][s]  = g_iPitchCount[id];
         g_bSecAlive[id][s]  = (is_user_alive(id) != 0);
         g_bSecLag[id][s]    = g_bLag[id] || g_bHitch;
+        // A stable high ping does not distort the game time of usercmds,
+        // only loss, server hitches and ping changes do.
+        jitter = IntAbs(ping - g_iPrevPing[id]);
+        g_iPrevPing[id] = ping;
+        g_bSecLoss[id][s]    = g_bHitch || loss > lagLoss;
+        g_bSecNet[id][s]     = g_bSecLoss[id][s] || ((jitLimit > 0) ? (jitter > jitLimit) : (ping > lagPing));
+        g_bSecFull[id][s]    = g_bSecAlive[id][s] && !g_bDeadSec[id] && g_iFrames[id] > 0;
+        g_iSecPackets[id][s] = g_iPackets[id];
+        g_iSecRoll[id][s]    = g_iRollCount[id];
         g_iSecHead[id]      = (s + 1) % SEC_RING;
         g_iMsec[id]       = 0;
         g_iFrames[id]     = 0;
         g_fYawSum[id]     = 0.0;
         g_iPitchCount[id] = 0;
+        g_iPackets[id]    = 0;
+        g_iRollCount[id]  = 0;
+        g_bDeadSec[id]    = false;
         if (g_bKicked[id] || !g_bSecAlive[id][s])
             continue;
         SecStats(id, secs, speedLimit, spinLimit, speedBad, spinBad, pitchSum, maxMsec, sumMsec, sumReal, valid);
@@ -3420,6 +4163,28 @@ public task_SecondCheck()
             formatex(detail, charsmax(detail), "spinbot: %d/%d sec over %.0f deg/sec",
                 spinBad, secs, spinLimit);
             AddViolation(id, DETECT_SPIN, detail, float(secs));
+        }
+        if (!CVI(CV_FAKELAG) && !CVI(CV_SLOWMO) && !CVI(CV_ROLL))
+            continue;
+        NetStats(id, secs, CVI(CV_FAKELAG_PPS), CVI(CV_FAKELAG_FPS), CVF(CV_SLOWMO_RATIO), CVI(CV_SLOWMO_FRAMES),
+            lagBad, slowBad, rollSum, minPackets, minRatio);
+        if (CVI(CV_ROLL) && rollSum >= CVI(CV_ROLL_WARNS))
+        {
+            formatex(detail, charsmax(detail), "view roll (anti-aim): %d frames in %d sec over %.0f deg, last %.1f",
+                rollSum, secs, CVF(CV_ROLL_LIMIT), g_fLastBadRoll[id]);
+            AddViolation(id, DETECT_ROLL, detail, float(secs));
+        }
+        if (CVI(CV_SLOWMO) && slowBad >= CVI(CV_SLOWMO_SECS))
+        {
+            formatex(detail, charsmax(detail), "slow game time (airstuck / slowmotion): %d/%d sec below x%.2f, min x%.2f",
+                slowBad, secs, CVF(CV_SLOWMO_RATIO), minRatio);
+            AddViolation(id, DETECT_SLOWMO, detail, float(secs));
+        }
+        if (CVI(CV_FAKELAG) && lagBad >= CVI(CV_FAKELAG_SECS))
+        {
+            formatex(detail, charsmax(detail), "fakelag (choked packets): %d/%d sec under %d packets/sec at %d+ fps, min %d",
+                lagBad, secs, CVI(CV_FAKELAG_PPS), CVI(CV_FAKELAG_FPS), minPackets);
+            AddViolation(id, DETECT_FAKELAG, detail, float(secs));
         }
     }
 }
@@ -3529,6 +4294,17 @@ public cmd_Stats(id, level, cid)
         h[ST_SMOOTH], h[ST_AUTOSTOP], h[ST_HS], t[ST_HS]);
     console_print(id, "[AC] last %d sec: speed %d bad (max %d msec, avg x%.2f), spin %d bad, pitch %d frames, fps %d bad (max %d)",
         secs, speedBad, maxMsec, avg, spinBad, pitchSum, fpsBad, maxFps);
+    new lagBad, slowBad, rollSum, minPackets;
+    new Float:minRatio;
+    NetStats(target, secs, CVI(CV_FAKELAG_PPS), CVI(CV_FAKELAG_FPS), CVF(CV_SLOWMO_RATIO), CVI(CV_SLOWMO_FRAMES),
+        lagBad, slowBad, rollSum, minPackets, minRatio);
+    console_print(id, "[AC] last %d sec: fakelag %d bad (min %d pkt/sec), slowmo %d bad (min x%.2f), roll %d frames",
+        secs, lagBad, minPackets, slowBad, minRatio, rollSum);
+    new selNeed = CVI(CV_QUERY_SELECT_CHECKS);
+    if (selNeed < 2)
+        selNeed = 2;
+    console_print(id, "[AC] selective query drops: worst %d/%d checks in a row, settings cancels %d/%d, last answered query #%d of %d",
+        g_iSelMaxMiss[target], selNeed, g_iSetCancel[target], CVI(CV_SETTINGS_CANCELS), g_iQMaxAns[target], g_iQSerial[target]);
     console_print(id, "[AC] sens %.3f, m_yaw %.4f, m_filter %.0f, m_customaccel %.0f, ex_interp %.3f",
         g_fCl[target][CL_SENS], g_fCl[target][CL_MYAW], g_fCl[target][CL_MFILTER],
         g_fCl[target][CL_MACCEL], g_fCl[target][CL_INTERP]);
@@ -3583,10 +4359,16 @@ public cmd_Reset(id, level, cid)
     g_iQueryFails[target]  = 0;
     g_bNeverLogged[target] = false;
     g_bProbing[target]     = false;
+    g_iSelMaxMiss[target]  = 0;
+    g_iSetCancel[target]   = 0;
+    g_bUnknownLogged[target] = false;
+    for (new q = 0; q < QSLOTS; q++)
+        g_iIdentMiss[target][q] = 0;
     remove_task(target + TASK_PROBE);
     for (new k = 0; k < VERIFY_KINDS; k++)
     {
         g_iVerifyLeft[target][k] = 0;
+        g_iVerifyTry[target][k]  = 0;
         remove_task(TASK_VERIFY + k * MAXP + target);
     }
     if (g_hVault != INVALID_HANDLE && g_szKey[target][0])
