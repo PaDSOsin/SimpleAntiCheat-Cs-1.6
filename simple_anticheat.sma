@@ -42,6 +42,74 @@
  *     seconds plus the player's ping, because the client still moves with the
  *     old (locked) speed until it receives the new one.
  *
+ * 1.3.3:
+ *   - #5 (no query): honest players were kicked for "no answer to cvar
+ *     queries". Every check sent all queries (cheat + protected + settings +
+ *     trap cvar, up to ~140) in one frame; the client may not fit that many
+ *     replies (most of them "Bad CVAR request") into one reliable message, or
+ *     drop them as a flood, and then not a single answer comes back. In addition
+ *     the answer counter was cleared by the repeated check, so answers that
+ *     came late (after ac_query_timeout) were lost and the second check
+ *     failed too. Now:
+ *       - queries are sent in batches of QUERY_BATCH every QUERY_BATCH_DELAY
+ *         seconds, the timeout starts after the last batch;
+ *       - any answer at any time (also a late one or a settings
+ *         verification) clears the failed checks counter;
+ *       - after a check without answers only one light probe query is sent,
+ *         and the player is punished only if the probe is not answered too
+ *         (at least 2 checks in a row, whatever ac_query_fails is);
+ *       - a check during which the player or the server lagged (not only at
+ *         the moment of the timeout) is not counted.
+ *   - The kick / ban reason now shows why the player was punished:
+ *     "Detect #5 (NO_QUERY: no answer to cvar queries, ...)". The chat
+ *     notification shows the detection name, amx_acstats shows the cvar
+ *     query state.
+ *
+ * 1.3.4:
+ *   - #5 (no query): after moving to ReHLDS (Reunion, Metamod-r, ...) honest
+ *     players were kicked with "last answer never": not a single answer came
+ *     from them during the whole session. That is not a client blocking
+ *     queries mid-game, it is either a server that does not deliver the
+ *     answers (an engine / metamod / plugin layer between the client and
+ *     AMXX), or a client that does not support cvar queries at all (old or
+ *     modified non-steam builds that Reunion lets in). Now:
+ *       - while no player on the server has answered a single query since
+ *         the map start, nobody is punished for #5; a warning is written to
+ *         the log and the server console once per map;
+ *       - a player that never answered (while others do) is punished only
+ *         with ac_query_never 1; by default (0) it is logged once per
+ *         session and the admins are notified, because such a client
+ *         cannot be checked by cvars anyway;
+ *       - a player that answered before and then stops answering is still
+ *         punished (the usual query blocking cheat);
+ *       - a check whose queries could not be sent is not counted;
+ *       - every counted check without answers is logged as [Query], and
+ *         amx_acstats shows how many players answered on this map.
+ *
+ * 1.3.5:
+ *   - #5 (no query): honest players on ReHLDS + Reunion were still kicked,
+ *     now with "last answer N sec ago": the client answered the first
+ *     queries and then went silent for a while. The engine path (ReHLDS,
+ *     Metamod-r, AMXX) handles the queries and answers the same way HLDS
+ *     does, so the silence comes from the client side. Reunion lets in
+ *     non-steam builds, and their built-in protection (anti slowhack / anti
+ *     flood) can throttle or pause cvar queries when a server sends many of
+ *     them in a row. A full check (cheat + protected + settings + trap
+ *     cvars) at 40 queries per second could trigger it, and one check plus
+ *     one probe (~30 sec) was then enough for a kick. Now:
+ *       - the full check is sent slowly: ac_query_batch queries every
+ *         ac_query_delay seconds (2 / 0.5 = 4 per second by default);
+ *       - after a check without answers the client gets no other queries,
+ *         only single probe queries with a QUERY_PROBE_GAP pause before each,
+ *         so a throttled client can recover; regular checks wait until the
+ *         probes are over;
+ *       - the player is punished only after ac_query_fails (default 3)
+ *         unanswered checks in a row AND at least ac_query_silence seconds
+ *         (default 120) without a single answer; any answer, also a late
+ *         one, stops the probes and clears the counter;
+ *       - answers are matched to a check by an answer counter instead of
+ *         comparing game time stamps.
+ *
  * Commands:
  *   amx_acstats [name|#userid]           - VL and sample counters
  *   amx_acdebug <name|#userid> [seconds] - dump usercmds to the debug log
@@ -59,7 +127,7 @@
 #include <hlsdk_const>
 #include <nvault>
 #define PLUGIN  "Simple AntiCheat"
-#define VERSION "1.3.2"
+#define VERSION "1.3.5"
 #define AUTHOR  "Rust"
 // Player slots and task id bases
 #define MAXP              33
@@ -68,6 +136,8 @@
 #define TASK_QUERY        5300
 #define TASK_VERIFY       5400
 #define TASK_KICK         5500
+#define TASK_QSEND        5600
+#define TASK_PROBE        5700
 // Files
 #define LOG_FILE          "anticheat.log"
 #define DEBUG_FILE        "ac_debug.log"
@@ -97,6 +167,14 @@
 #define AUTOSTOP_UNLOCK   1.0
 #define CHECK_JITTER      0.3
 #define VERIFY_TIMEOUT    6.0
+// Cvar queries: the probe cvar asked after a check without answers and the
+// pause before every probe (no other queries are sent to the client then).
+// Batch size and delay of a full check are cvars (ac_query_batch / _delay).
+#define QUERY_PROBE       "sensitivity"
+#define QUERY_PROBE_GAP   10.0
+// Kick reason: full length and the part taken from the detection detail
+#define REASON_LEN        128
+#define REASON_DETAIL     96
 // Move vector, mouse step (GCD) and recoil tolerances
 #define VECTOR_MIN_MOVE   30.0
 #define VECTOR_TOLERANCE  0.01
@@ -205,6 +283,35 @@ enum
     DETECT_AUTOSTOP,        // #24
     DETECT_TOTAL
 };
+// Detection names, shown in brackets after "Detect #N"
+new const g_szDetectName[DETECT_TOTAL][] =
+{
+    "NONE",
+    "CHEAT_CVAR",
+    "BAD_VALUE",
+    "FILE",
+    "SPEED",
+    "NO_QUERY",
+    "BHOP",
+    "PITCH",
+    "SPIN",
+    "SNAP",
+    "STRAFE",
+    "GSTRAFE",
+    "NOKEYS",
+    "VECTOR",
+    "FASTSTRAFE",
+    "TRAP",
+    "GCD",
+    "NORECOIL",
+    "TRIGGER",
+    "AUTOFIRE",
+    "FPS",
+    "SILENT",
+    "SMOOTH",
+    "HEADSHOT",
+    "AUTOSTOP"
+};
 // Cvar indexes
 enum
 {
@@ -232,6 +339,10 @@ enum
     CV_QUERY,
     CV_QUERY_TIMEOUT,
     CV_QUERY_FAILS,
+    CV_QUERY_NEVER,
+    CV_QUERY_BATCH,
+    CV_QUERY_DELAY,
+    CV_QUERY_SILENCE,
     CV_JUMP_WINDOW,
     CV_BHOP,
     CV_BHOP_JUMPS,
@@ -496,8 +607,20 @@ new g_iFrBtn[MAXP][FRAMES];
 new g_iFrHead[MAXP];
 new g_iFrFill[MAXP];
 // Cvar queries
-new g_iAnswered[MAXP];
+new Float:g_fLastAnswer[MAXP];
+new Float:g_fFirstQuery[MAXP];
+new g_iAnswerSeq[MAXP];
+new g_iQuerySeq[MAXP];
+new bool:g_bProbing[MAXP];
+new bool:g_bQueryLag[MAXP];
+new g_iQueryPos[MAXP];
 new g_iQueryFails[MAXP];
+new bool:g_bAnswered[MAXP];
+new bool:g_bNeverLogged[MAXP];
+new g_iSrvAnswers;
+new g_iSrvAnswered;
+new bool:g_bSrvWarned;
+new g_szKickReason[MAXP][REASON_LEN];
 new Float:g_fCl[MAXP][CL_TOTAL];
 // Settings verification
 new g_iVerifyLeft[MAXP][VERIFY_KINDS];
@@ -739,7 +862,7 @@ NotifyKick(id, flag, bool:ban)
         return;
     new name[32];
     get_user_name(id, name, charsmax(name));
-    client_print(0, print_chat, "[AC] %s %s: Detect #%d", name, ban ? "banned" : "kicked", flag);
+    client_print(0, print_chat, "[AC] %s %s: Detect #%d (%s)", name, ban ? "banned" : "kicked", flag, g_szDetectName[flag]);
 }
 // Chat message to online admins, rate limited per player.
 NotifyAdmins(id, const fmt[], any:...)
@@ -772,6 +895,34 @@ SafeCmdArg(str[])
             str[i] = '_';
     }
 }
+// Kick / ban reason: "Detect #N (NAME: why)". The VL part of the detail is
+// cut off and quotes / separators that could break the command are removed.
+BuildReason(flag, const detail[], out[], len)
+{
+    new why[REASON_DETAIL + 1];
+    copy(why, charsmax(why), detail);
+    new cut = contain(why, " | ");
+    if (cut != -1)
+        why[cut] = 0;
+    new j = 0;
+    for (new i = 0; why[i]; i++)
+    {
+        if (why[i] == '"' || why[i] == 39)
+            continue;
+        if (why[i] == ';')
+            why[j++] = ',';
+        else if (why[i] < ' ')
+            why[j++] = ' ';
+        else
+            why[j++] = why[i];
+    }
+    why[j] = 0;
+    trim(why);
+    if (why[0])
+        formatex(out, len, "Detect #%d (%s: %s)", flag, g_szDetectName[flag], why);
+    else
+        formatex(out, len, "Detect #%d (%s)", flag, g_szDetectName[flag]);
+}
 // Bans with ac_ban_cmd, or with banid / addip when the template is empty.
 BanPlayer(id, flag, const reason[])
 {
@@ -779,7 +930,8 @@ BanPlayer(id, flag, const reason[])
     new minutes = CVI(CV_BAN_TIME);
     if (minutes < 0)
         minutes = 0;
-    new auth[35], ip[16], tpl[192];
+    new auth[35], ip[16], tpl[320];
+    copy(g_szKickReason[id], charsmax(g_szKickReason[]), reason);
     get_user_authid(id, auth, charsmax(auth));
     get_user_ip(id, ip, charsmax(ip), 1);
     SafeCmdArg(auth);
@@ -821,7 +973,10 @@ public task_Kick(const param[], taskid)
     new id = taskid - TASK_KICK;
     if (id < 1 || id >= MAXP || !is_user_connected(id) || get_user_userid(id) != param[0])
         return;
-    server_cmd("kick #%d ^"Detect #%d^"", param[0], param[1]);
+    if (g_szKickReason[id][0])
+        server_cmd("kick #%d ^"%s^"", param[0], g_szKickReason[id]);
+    else
+        server_cmd("kick #%d ^"Detect #%d (%s)^"", param[0], param[1], g_szDetectName[param[1]]);
 }
 // Kicks or bans according to ac_punish; immune players and log-only mode
 // are just logged. Returns true when the player was actually punished.
@@ -842,7 +997,7 @@ bool:Punish(id, flag, const detail[])
         formatex(prefix, charsmax(prefix), immune ? "[Immune #%d]" : "[LogOnly #%d]", flag);
         LogLine(id, prefix, detail);
         DumpFrames(id, prefix);
-        NotifyAdmins(id, "Detect #%d (%s)", flag, immune ? "immune" : "log only");
+        NotifyAdmins(id, "Detect #%d %s (%s)", flag, g_szDetectName[flag], immune ? "immune" : "log only");
         return false;
     }
     g_bKicked[id] = true;
@@ -852,8 +1007,8 @@ bool:Punish(id, flag, const detail[])
     DumpFrames(id, prefix);
     NotifyKick(id, flag, ban);
     SaveVL(id);
-    new reason[24];
-    formatex(reason, charsmax(reason), "Detect #%d", flag);
+    new reason[REASON_LEN];
+    BuildReason(flag, detail, reason, charsmax(reason));
     if (ban)
         BanPlayer(id, flag, reason);
     else
@@ -1238,7 +1393,11 @@ public plugin_init()
     // Cvar query blocking
     RegCvar(CV_QUERY,                 "ac_query",                 "1");
     RegCvar(CV_QUERY_TIMEOUT,         "ac_query_timeout",         "15.0");
-    RegCvar(CV_QUERY_FAILS,           "ac_query_fails",           "2");
+    RegCvar(CV_QUERY_FAILS,           "ac_query_fails",           "3");
+    RegCvar(CV_QUERY_NEVER,           "ac_query_never",           "0");
+    RegCvar(CV_QUERY_BATCH,           "ac_query_batch",           "2");
+    RegCvar(CV_QUERY_DELAY,           "ac_query_delay",           "0.5");
+    RegCvar(CV_QUERY_SILENCE,         "ac_query_silence",         "120");
     // Bhop scripts
     RegCvar(CV_JUMP_WINDOW,           "ac_jump_window",           "180.0");
     RegCvar(CV_BHOP,                  "ac_bhop",                  "1");
@@ -1561,8 +1720,17 @@ ResetPlayer(id)
     g_fYawSum[id]       = 0.0;
     g_iPitchCount[id]   = 0;
     g_fLastBadPitch[id] = 0.0;
-    g_iAnswered[id]     = 0;
+    g_fLastAnswer[id]   = 0.0;
+    g_fFirstQuery[id]   = 0.0;
+    g_iAnswerSeq[id]    = 0;
+    g_iQuerySeq[id]     = 0;
+    g_bProbing[id]      = false;
+    g_bQueryLag[id]     = false;
+    g_iQueryPos[id]     = -1;
     g_iQueryFails[id]   = 0;
+    g_bAnswered[id]     = false;
+    g_bNeverLogged[id]  = false;
+    g_szKickReason[id][0] = 0;
     for (new c = 0; c < CL_TOTAL; c++)
         g_fCl[id][c] = g_fClientDefault[c];
     for (new k = 0; k < VERIFY_KINDS; k++)
@@ -1678,6 +1846,8 @@ public client_disconnected(id)
 {
     remove_task(id + TASK_CHECK);
     remove_task(id + TASK_QUERY);
+    remove_task(id + TASK_QSEND);
+    remove_task(id + TASK_PROBE);
     remove_task(id + TASK_KICK);
     if (!g_bIgnore[id])
     {
@@ -1742,58 +1912,190 @@ public ev_Death()
             "headshot ratio, kills", CVF(CV_HS_WINDOW));
 }
 // Client cvar checks
+// Queries sent at once (ac_query_batch) and the delay between the batches of a full check.
+QueryBatch()
+{
+    new n = CVI(CV_QUERY_BATCH);
+    return (n < 1) ? 1 : n;
+}
+Float:QueryDelay()
+{
+    new Float:d = CVF(CV_QUERY_DELAY);
+    return (d < 0.1) ? 0.1 : d;
+}
 // Queries cheat, protected and settings cvars plus one random fake cvar.
+// The queries go out slowly (ac_query_batch every ac_query_delay seconds):
+// many queries in a row make the client overflow / drop its replies, and
+// clients with a built-in anti flood protection stop answering for a while.
 public task_CvarCheck(taskid)
 {
     new id = taskid - TASK_CHECK;
     if (!is_user_connected(id) || g_bKicked[id])
         return;
-    g_iAnswered[id] = 0;
-    new param[2];
-    for (new i = 0; i < g_iCheatCount; i++)
-    {
-        param[0] = i;
-        query_client_cvar(id, g_szCheatCvars[i], "cb_CheatCvar", 2, param);
-    }
-    for (new i = 0; i < g_iProtCount; i++)
-    {
-        param[0] = i;
-        query_client_cvar(id, g_szProtCvars[i], "cb_ProtCvar", 2, param);
-    }
-    param[1] = 0;
-    for (new i = 0; i < CL_TOTAL; i++)
-    {
-        param[0] = i;
-        query_client_cvar(id, g_szClientCvars[i], "cb_ClientCvar", 2, param);
-    }
-    if (CVI(CV_TRAP))
-    {
-        new fake[16];
-        new len = random_num(8, 12);
-        fake[0] = 'a' + random_num(0, 25);
-        for (new i = 1; i < len; i++)
-            fake[i] = (random_num(0, 3) == 0) ? ('0' + random_num(0, 9)) : ('a' + random_num(0, 25));
-        fake[len] = 0;
-        param[0] = 0;
-        query_client_cvar(id, fake, "cb_Trap", 2, param);
-    }
-    if (CVI(CV_QUERY))
-    {
-        remove_task(id + TASK_QUERY);
-        set_task(CVF(CV_QUERY_TIMEOUT), "task_QueryTimeout", id + TASK_QUERY);
-    }
     new Float:next = CVF(CV_INTERVAL) * random_float(1.0 - CHECK_JITTER, 1.0 + CHECK_JITTER);
-    new Float:minNext = CVF(CV_QUERY_TIMEOUT) + 5.0;
+    // After a check without answers only the single probe queries are sent,
+    // the client must not be flooded again before it is judged.
+    if (g_bProbing[id] && CVI(CV_QUERY))
+    {
+        set_task(next, "task_CvarCheck", taskid);
+        return;
+    }
+    g_bProbing[id] = false;
+    remove_task(id + TASK_QUERY);
+    remove_task(id + TASK_QSEND);
+    remove_task(id + TASK_PROBE);
+    if (g_fFirstQuery[id] <= 0.0)
+        g_fFirstQuery[id] = get_gametime();
+    BeginQueryWait(id);
+    g_iQueryPos[id] = 0;
+    SendQueryBatch(id);
+    new batch = QueryBatch();
+    new Float:sendTime = float((QueryCount() + batch - 1) / batch) * QueryDelay();
+    new Float:minNext = sendTime + CVF(CV_QUERY_TIMEOUT) + 5.0;
     if (next < minNext)
         next = minNext;
     set_task(next, "task_CvarCheck", taskid);
+}
+// Number of queries in one full check.
+QueryCount()
+{
+    return g_iCheatCount + g_iProtCount + CL_TOTAL + (CVI(CV_TRAP) ? 1 : 0);
+}
+// Starts waiting for an answer: any answer that comes after this point
+// (to any query, also a late one) proves the client answers.
+BeginQueryWait(id)
+{
+    g_iQuerySeq[id] = g_iAnswerSeq[id];
+    g_bQueryLag[id] = false;
+}
+public task_QuerySend(taskid)
+{
+    new id = taskid - TASK_QSEND;
+    if (!is_user_connected(id) || g_bKicked[id])
+    {
+        g_iQueryPos[id] = -1;
+        return;
+    }
+    SendQueryBatch(id);
+}
+// Sends the next batch of queries of the current check; after the last
+// batch the no-answer timeout is started.
+SendQueryBatch(id)
+{
+    new pos = g_iQueryPos[id];
+    if (pos < 0)
+        return;
+    new total = QueryCount();
+    new batch = QueryBatch();
+    new param[2], i, sent = 0;
+    while (sent < batch && pos < total)
+    {
+        i = pos;
+        pos++;
+        sent++;
+        param[1] = 0;
+        if (i < g_iCheatCount)
+        {
+            param[0] = i;
+            if (!query_client_cvar(id, g_szCheatCvars[i], "cb_CheatCvar", 2, param))
+                g_bQueryLag[id] = true;
+            continue;
+        }
+        i -= g_iCheatCount;
+        if (i < g_iProtCount)
+        {
+            param[0] = i;
+            if (!query_client_cvar(id, g_szProtCvars[i], "cb_ProtCvar", 2, param))
+                g_bQueryLag[id] = true;
+            continue;
+        }
+        i -= g_iProtCount;
+        if (i < CL_TOTAL)
+        {
+            param[0] = i;
+            if (!query_client_cvar(id, g_szClientCvars[i], "cb_ClientCvar", 2, param))
+                g_bQueryLag[id] = true;
+            continue;
+        }
+        new fake[16];
+        new len = random_num(8, 12);
+        fake[0] = 'a' + random_num(0, 25);
+        for (new k = 1; k < len; k++)
+            fake[k] = (random_num(0, 3) == 0) ? ('0' + random_num(0, 9)) : ('a' + random_num(0, 25));
+        fake[len] = 0;
+        param[0] = 0;
+        if (!query_client_cvar(id, fake, "cb_Trap", 2, param))
+            g_bQueryLag[id] = true;
+    }
+    if (pos < total)
+    {
+        g_iQueryPos[id] = pos;
+        set_task(QueryDelay(), "task_QuerySend", id + TASK_QSEND);
+        return;
+    }
+    g_iQueryPos[id] = -1;
+    ArmQueryTimeout(id);
+}
+ArmQueryTimeout(id)
+{
+    if (!CVI(CV_QUERY))
+    {
+        g_bProbing[id] = false;
+        return;
+    }
+    remove_task(id + TASK_QUERY);
+    set_task(CVF(CV_QUERY_TIMEOUT), "task_QueryTimeout", id + TASK_QUERY);
+}
+// Any answer proves that the client does not block queries: the failed
+// checks counter is cleared and the probes stop.
+MarkAnswer(id)
+{
+    g_fLastAnswer[id] = get_gametime();
+    g_iAnswerSeq[id]++;
+    g_iQueryFails[id] = 0;
+    g_iSrvAnswers++;
+    if (g_bProbing[id])
+    {
+        g_bProbing[id] = false;
+        remove_task(id + TASK_PROBE);
+    }
+    if (!g_bAnswered[id])
+    {
+        g_bAnswered[id] = true;
+        g_iSrvAnswered++;
+    }
+}
+// After a check without answers: a pause without any queries, then one
+// light probe query.
+ScheduleProbe(id)
+{
+    g_bProbing[id] = true;
+    remove_task(id + TASK_PROBE);
+    set_task(QUERY_PROBE_GAP, "task_Probe", id + TASK_PROBE);
+}
+public task_Probe(taskid)
+{
+    new id = taskid - TASK_PROBE;
+    if (!is_user_connected(id) || g_bKicked[id] || !g_bProbing[id])
+        return;
+    remove_task(id + TASK_QUERY);
+    BeginQueryWait(id);
+    new param[2];
+    if (!query_client_cvar(id, QUERY_PROBE, "cb_Probe", 2, param))
+        g_bQueryLag[id] = true;
+    ArmQueryTimeout(id);
+}
+public cb_Probe(id, const cvar[], const value[], const param[])
+{
+    if (is_user_connected(id))
+        MarkAnswer(id);
 }
 // A cvar that exists only in cheats was answered.
 public cb_CheatCvar(id, const cvar[], const value[], const param[])
 {
     if (!is_user_connected(id))
         return;
-    g_iAnswered[id]++;
+    MarkAnswer(id);
     if (g_bKicked[id] || equal(value, "Bad CVAR request"))
         return;
     new detail[128];
@@ -1805,7 +2107,7 @@ public cb_ProtCvar(id, const cvar[], const value[], const param[])
 {
     if (!is_user_connected(id))
         return;
-    g_iAnswered[id]++;
+    MarkAnswer(id);
     if (g_bKicked[id] || equal(value, "Bad CVAR request"))
         return;
     new idx = param[0];
@@ -1823,7 +2125,7 @@ public cb_ClientCvar(id, const cvar[], const value[], const param[])
 {
     if (!is_user_connected(id))
         return;
-    g_iAnswered[id]++;
+    MarkAnswer(id);
     new idx  = param[0];
     new kind = param[1] - 1;
     if (idx < 0 || idx >= CL_TOTAL)
@@ -1871,7 +2173,7 @@ public cb_Trap(id, const cvar[], const value[], const param[])
 {
     if (!is_user_connected(id))
         return;
-    g_iAnswered[id]++;
+    MarkAnswer(id);
     if (g_bKicked[id] || equal(value, "Bad CVAR request"))
         return;
     new detail[128];
@@ -1879,29 +2181,79 @@ public cb_Trap(id, const cvar[], const value[], const param[])
     Punish(id, DETECT_TRAP, detail);
 }
 // No answers at all: the client blocks cvar queries.
+// A check counts only if nothing came back since it started (late answers
+// to an earlier check count too) and nobody lagged while waiting. Every next
+// check is one probe query after a pause; the player is punished only after
+// ac_query_fails checks in a row and ac_query_silence seconds without answers.
 public task_QueryTimeout(taskid)
 {
     new id = taskid - TASK_QUERY;
     if (!is_user_connected(id) || g_bKicked[id])
         return;
-    if (g_iAnswered[id] > 0)
+    if (g_iAnswerSeq[id] != g_iQuerySeq[id])
     {
         g_iQueryFails[id] = 0;
+        g_bProbing[id]    = false;
         return;
     }
-    if (g_bLag[id])
-        return;
-    g_iQueryFails[id]++;
-    if (g_iQueryFails[id] >= CVI(CV_QUERY_FAILS))
+    if (g_bQueryLag[id] || g_bLag[id] || g_bHitch)
     {
-        new detail[128];
-        formatex(detail, charsmax(detail), "no answer to cvar queries, %d checks in a row", g_iQueryFails[id]);
-        if (!Punish(id, DETECT_NO_QUERY, detail))
-            g_iQueryFails[id] = 0;
+        ScheduleProbe(id);
         return;
     }
-    remove_task(id + TASK_CHECK);
-    set_task(1.0, "task_CvarCheck", id + TASK_CHECK);
+    g_iQueryFails[id]++;
+    new need = CVI(CV_QUERY_FAILS);
+    if (need < 2)
+        need = 2;
+    new Float:now = get_gametime();
+    new Float:silence = now - (g_bAnswered[id] ? g_fLastAnswer[id] : g_fFirstQuery[id]);
+    new Float:minSilence = CVF(CV_QUERY_SILENCE);
+    new detail[128], last[32];
+    if (g_bAnswered[id])
+        formatex(last, charsmax(last), "%.0f sec ago", now - g_fLastAnswer[id]);
+    else
+        copy(last, charsmax(last), "never");
+    if (CVI(CV_LOG_WARN) && !g_bNeverLogged[id] && (g_bAnswered[id] || !g_bSrvWarned))
+    {
+        formatex(detail, charsmax(detail), "no answer to cvar queries, check %d/%d, silent %.0f/%.0f sec, last answer %s",
+            g_iQueryFails[id], need, silence, minSilence, last);
+        LogLine(id, "[Query]", detail);
+    }
+    if (g_iQueryFails[id] < need || silence < minSilence)
+    {
+        ScheduleProbe(id);
+        return;
+    }
+    g_bProbing[id] = false;
+    if (!g_bAnswered[id] && (!g_iSrvAnswered || !CVI(CV_QUERY_NEVER)))
+    {
+        g_iQueryFails[id] = 0;
+        if (!g_iSrvAnswered)
+        {
+            ServerQueryWarning(id);
+            return;
+        }
+        if (!g_bNeverLogged[id])
+        {
+            g_bNeverLogged[id] = true;
+            LogLine(id, "[NoQuery]", "client never answered cvar queries (no query support, e.g. old non-steam build), cvar checks are not possible; ac_query_never 1 to kick");
+            NotifyAdmins(id, "never answers cvar queries, Detect #%d (%s) not applied", DETECT_NO_QUERY, g_szDetectName[DETECT_NO_QUERY]);
+        }
+        return;
+    }
+    formatex(detail, charsmax(detail), "no answer to cvar queries, %d checks in a row, %.0f sec silent, last answer %s",
+        g_iQueryFails[id], silence, last);
+    if (!Punish(id, DETECT_NO_QUERY, detail))
+        g_iQueryFails[id] = 0;
+}
+ServerQueryWarning(id)
+{
+    if (g_bSrvWarned)
+        return;
+    g_bSrvWarned = true;
+    new msg[] = "no player answered cvar queries on this map: the server does not deliver the answers (check meta list, Metamod-r and plugins that use cvar queries), Detect #5 is not applied";
+    LogLine(id, "[Query]", msg);
+    server_print("[AC] %s", msg);
 }
 public inconsistent_file(id, const filename[], reason[64])
 {
@@ -1919,7 +2271,7 @@ public inconsistent_file(id, const filename[], reason[64])
     formatex(prefix, charsmax(prefix), ban ? "[Ban #%d]" : "[Detect #%d]", DETECT_FILE);
     LogLine(id, prefix, detail);
     NotifyKick(id, DETECT_FILE, ban);
-    formatex(reason, 63, "Detect #%d", DETECT_FILE);
+    BuildReason(DETECT_FILE, detail, reason, 63);
     if (ban)
         BanPlayer(id, DETECT_FILE, reason);
     return PLUGIN_CONTINUE;
@@ -3012,6 +3364,8 @@ public task_SecondCheck()
         get_user_ping(id, ping, loss);
         g_iPing[id] = ping;
         g_bLag[id] = (ping > lagPing || loss > lagLoss);
+        if (g_bLag[id] || g_bHitch)
+            g_bQueryLag[id] = true;
         s = g_iSecHead[id];
         g_iSecMsec[id][s]   = g_iMsec[id];
         g_iSecReal[id][s]   = g_iTickMs;
@@ -3144,6 +3498,14 @@ public cmd_Stats(id, level, cid)
     FpsStats(target, secs, CVI(CV_FPS_MAX), fpsBad, maxFps);
     new Float:avg = (sumReal > 0) ? float(sumMsec) / float(sumReal) : 0.0;
     console_print(id, "[AC] %s | ping %d, loss %d%s", name, ping, loss, g_bLag[target] ? " (lag)" : "");
+    if (g_fLastAnswer[target] > 0.0)
+        console_print(id, "[AC] cvar queries: last answer %.0f sec ago, unanswered checks %d%s",
+            get_gametime() - g_fLastAnswer[target], g_iQueryFails[target], g_bProbing[target] ? " (probing)" : "");
+    else
+        console_print(id, "[AC] cvar queries: no answer yet, unanswered checks %d%s", g_iQueryFails[target],
+            g_bProbing[target] ? " (probing)" : "");
+    console_print(id, "[AC] server: %d players answered cvar queries on this map (%d answers)",
+        g_iSrvAnswered, g_iSrvAnswers);
     console_print(id, "[AC] bhop: perfect %d/%d, exact %d/%d, tap %d/%d, spam %d/%d",
         h[ST_BHOP], t[ST_BHOP], h[ST_BHOP_EXACT], t[ST_BHOP_EXACT], h[ST_BHOP_TAP], t[ST_BHOP_TAP],
         h[ST_BHOP_SPAM], t[ST_BHOP_SPAM]);
@@ -3218,6 +3580,10 @@ public cmd_Reset(id, level, cid)
     }
     for (new st = 0; st < STREAMS; st++)
         ClearStream(target, st);
+    g_iQueryFails[target]  = 0;
+    g_bNeverLogged[target] = false;
+    g_bProbing[target]     = false;
+    remove_task(target + TASK_PROBE);
     for (new k = 0; k < VERIFY_KINDS; k++)
     {
         g_iVerifyLeft[target][k] = 0;
