@@ -1,5 +1,4 @@
 /*
-/*
  * Simple AntiCheat \ Simple AntiCheat
  *
  * Server-side cheat detection for Counter-Strike 1.6 (AMX Mod X 1.8.2+). \ Серверное обнаружение читов для Counter-Strike 1.6 (AMX Mod X 1.8.2+).
@@ -11,6 +10,7 @@
  * - bhop / duck scripts, strafe helpers, non-keyboard movement, autostop \ - bhop / duck-скрипты, strafe-хелперы, движение без клавиатуры, autostop
  * - aim: snap, silent, smooth, mouse step (GCD), no-recoil, trigger, autofire \ - прицеливание: snap, silent, smooth, шаг мыши (GCD), no-recoil, trigger, autofire
  * - headshot ratio \ - доля хедшотов
+ * - wallhack tracking, nospread, knifebot, noflash (1.6.0) \ - слежение через стены, nospread, knifebot, noflash (1.6.0)
  *
  * Every detection adds violation level (VL); the player is punished when VL \ Каждое обнаружение добавляет уровень нарушений (VL); игрок наказывается, когда VL
  * reaches ac_vl_kick. VL decays over time and is kept between sessions. \ достигает ac_vl_kick. VL со временем уменьшается и сохраняется между сессиями.
@@ -209,6 +209,33 @@
  * - The cvar list line buffer is 512 chars, so long (UTF-8 / Russian) \ - Буфер строки списка cvars — 512 символов, поэтому длинные (UTF-8 / русские)
  *   comments in simple_anticheat.ini are no longer split. \   комментарии в simple_anticheat.ini больше не разрываются на две строки.
  *
+ * 1.6.0: \ 1.6.0:
+ * New checks (VL based, appended after #29, so saved VL stays compatible): \ Новые проверки (на VL, добавлены после #29, сохранённые VL совместимы):
+ * - #30 WALLTRACK: the crosshair stays on the body of a hidden, moving \ - #30 WALLTRACK: прицел держится на теле скрытого за стеной движущегося
+ *   enemy while the view turns with him. Counted only after the enemy has \   врага, пока вид поворачивается вслед за ним. Считается только после того,
+ *   been the nearest hidden target for ac_wall_hidden sec + ping, in \   как враг ac_wall_hidden сек + пинг был ближайшей скрытой целью; кусками по
+ *   0.5 sec parts (a part is bad at WALL_BUCKET_BAD % on the hitbox). \   0.5 сек (кусок плохой при WALL_BUCKET_BAD % времени на хитбоксе).
+ * - #31 NOSPREAD: the view moves for exactly the frame a bullet is fired \ - #31 NOSPREAD: вид сдвигается ровно на тот кадр, в котором вылетает пуля,
+ *   and returns on the next one (spread compensation). The shot frame is \   и возвращается на следующем (компенсация разброса). Кадр выстрела
+ *   found by the clip decrease, any direction counts (no target needed). \   определяется по уменьшению обоймы, направление любое (цель не нужна).
+ * - #32 KNIFEBOT: with an idle knife, the attack comes within \ - #32 KNIFEBOT: при ноже без атак удар приходит в течение
+ *   ac_knifebot_ms after an enemy (lag compensated) enters knife range. \   ac_knifebot_ms после входа врага (с учётом лага) в радиус ножа.
+ * - #33 NOFLASH: far hits on enemies while fully flashed (white \ - #33 NOFLASH: попадания по дальним врагам при полном ослеплении (белый
+ *   ScreenFade, alpha 255), counted once per flash. \   ScreenFade, alpha 255), считается один раз на флешку.
+ * - #20 FPS is active again (default limit 1000 fps = only values a normal \ - #20 FPS снова работает (лимит 1000 fps = только значения, которых обычный
+ *   client cannot reach; ac_fps_max 100 to limit to 100 fps). \   клиент не может достичь; ac_fps_max 100 для лимита 100 fps).
+ * Fixes: \ Исправления:
+ * - #28 ROLL: every bad frame was counted twice, so ac_roll_warns worked \ - #28 ROLL: каждый плохой кадр считался дважды, поэтому ac_roll_warns
+ *   as half of its value. \   срабатывал на половине своего значения.
+ * - VL save / restore and amx_acstats buffers enlarged for 33 detections. \ - Буферы сохранения VL и amx_acstats увеличены под 33 обнаружения.
+ * Optimization: \ Оптимизация:
+ * - Lag compensated enemy positions are computed once per server frame \ - Позиции врагов с учётом лага считаются один раз за кадр сервера
+ *   and player, not for every usercmd (many usercmds share a packet). \   на игрока, а не на каждый usercmd (в одном пакете много usercmd).
+ * - The visibility trace of the aim target is cached for the frame. \ - Трассировка видимости цели кэшируется на кадр.
+ * - Frame dumps open the debug log once instead of once per line, \ - Дампы кадров открывают debug-лог один раз, а не на каждую строку;
+ *   amx_acdebug keeps it open while a debug session runs. \   amx_acdebug держит его открытым, пока идёт отладка.
+ * - The punch angle is read once per usercmd. \ - Угол punch читается один раз за usercmd.
+ *
  * Commands:
  *   amx_acstats [name|#userid]           - VL and sample counters
  *   amx_acdebug <name|#userid> [seconds] - dump usercmds to the debug log
@@ -226,7 +253,7 @@
 #include <hlsdk_const>
 #include <nvault>
 #define PLUGIN  "Simple AntiCheat"
-#define VERSION "1.5.2"
+#define VERSION "1.6.0"
 #define AUTHOR  "Rust"
 #define MAXP              33
 #define TASK_CHECK        5100
@@ -278,7 +305,7 @@
 #define RING              64
 #define SEC_RING          30
 #define FRAMES            64
-#define STREAMS           22
+#define STREAMS           26
 #define ST_BHOP           0
 #define ST_GSTRAFE        1
 #define ST_STRAFE         2
@@ -301,6 +328,22 @@
 #define ST_HS             19
 #define ST_AUTOSTOP       20
 #define ST_SILENT_STRONG  21
+#define ST_WALL           22
+#define ST_NOSPREAD       23
+#define ST_KNIFE          24
+#define ST_NOFLASH        25
+#define WALL_FOV          8.0
+#define WALL_MIN_SPEED    60.0
+#define WALL_MIN_TURN     8.0
+#define WALL_BUCKET_MS    500
+#define WALL_BUCKET_BAD   60
+#define NOSPREAD_MSEC     20
+#define NOSPREAD_MAX      10.0
+#define NOSPREAD_RETURN   0.35
+#define NOFLASH_MIN_HOLD  1.0
+#define NOFLASH_LATENCY   0.2
+#define NOFLASH_END       0.3
+#define NOFLASH_HITS      2
 #define RW_SIZE           64
 #define RW_STEP           0.008
 #define AIM_NONE          999.0
@@ -362,6 +405,10 @@ enum
     DETECT_SLOWMO,          // #27
     DETECT_ROLL,            // #28
     DETECT_SETTINGS,        // #29
+    DETECT_WALLTRACK,       // #30
+    DETECT_NOSPREAD,        // #31
+    DETECT_KNIFEBOT,        // #32
+    DETECT_NOFLASH,         // #33
     DETECT_TOTAL
 };
 new const g_szDetectName[DETECT_TOTAL][] =
@@ -395,7 +442,11 @@ new const g_szDetectName[DETECT_TOTAL][] =
     "FAKELAG",
     "SLOWMO",
     "ROLL",
-    "SETTINGS"
+    "SETTINGS",
+    "WALLTRACK",
+    "NOSPREAD",
+    "KNIFEBOT",
+    "NOFLASH"
 };
 enum
 {
@@ -561,6 +612,30 @@ enum
     CV_SETTINGS_CANCELS,
     CV_SETTINGS_WINDOW,
     CV_SETTINGS_VL,
+    CV_WALL,
+    CV_WALL_SAMPLES,
+    CV_WALL_PERCENT,
+    CV_WALL_HIDDEN,
+    CV_WALL_WINDOW,
+    CV_WALL_VL,
+    CV_NOSPREAD,
+    CV_NOSPREAD_MIN,
+    CV_NOSPREAD_SAMPLES,
+    CV_NOSPREAD_PERCENT,
+    CV_NOSPREAD_VL,
+    CV_KNIFE,
+    CV_KNIFE_MS,
+    CV_KNIFE_IDLE,
+    CV_KNIFE_RANGE,
+    CV_KNIFE_SAMPLES,
+    CV_KNIFE_PERCENT,
+    CV_KNIFE_WINDOW,
+    CV_KNIFE_VL,
+    CV_NOFLASH,
+    CV_NOFLASH_COUNT,
+    CV_NOFLASH_WINDOW,
+    CV_NOFLASH_DIST,
+    CV_NOFLASH_VL,
     CV_PUNISH,
     CV_BAN_TIME,
     CV_ADMIN_NOTIFY,
@@ -834,6 +909,30 @@ new Float:g_fRwOrg[MAXP][RW_SIZE][3];
 new bool:g_bRwDuck[MAXP][RW_SIZE];
 new g_iRwHead[MAXP];
 new g_iRwFill[MAXP];
+new g_hDebug;
+new g_iEnCacheId;
+new Float:g_fEnCacheTime;
+new Float:g_fEnOrg[MAXP][3];
+new bool:g_bEnDuck[MAXP];
+new bool:g_bEnOk[MAXP];
+new g_iVisId;
+new g_iVisTgt;
+new Float:g_fVisTime;
+new bool:g_bVisRes;
+new g_iLastWeapon[MAXP];
+new g_iLastClip[MAXP];
+new g_iWallTgt[MAXP];
+new Float:g_fWallSince[MAXP];
+new g_iWallMs[MAXP];
+new g_iWallOnMs[MAXP];
+new Float:g_fWallTurn[MAXP];
+new bool:g_bKnifeIn[MAXP];
+new bool:g_bKnifeIdle[MAXP];
+new g_iKnifeEnter[MAXP];
+new g_iKnifeLastAtk[MAXP];
+new Float:g_fBlindFrom[MAXP];
+new Float:g_fBlindUntil[MAXP];
+new g_iBlindHits[MAXP];
 RegCvar(idx, const name[], const def[])
 {
     g_pCvar[idx] = register_cvar(name, def);
@@ -886,29 +985,75 @@ GetEye(id, Float:out[3])
     for (new i = 0; i < 3; i++)
         out[i] += ofs[i];
 }
-LogFile(const file[], const fmt[], any:...)
+CleanLog(msg[])
 {
-    new msg[512];
-    vformat(msg, charsmax(msg), fmt, 3);
     for (new i = 0; msg[i]; i++)
     {
         if (msg[i] > 0 && msg[i] < ' ')
             msg[i] = ' ';
     }
+}
+LogOpen(const file[])
+{
+    new path[128];
+    formatex(path, charsmax(path), "%s/%s", g_szLogsDir, file);
+    return fopen(path, "at");
+}
+LogPut(f, const msg[])
+{
+    new date[32], line[560];
+    get_time("%m/%d/%Y - %H:%M:%S", date, charsmax(date));
+    formatex(line, charsmax(line), "L %s: %s^n", date, msg);
+    fputs(f, line);
+}
+LogFile(const file[], const fmt[], any:...)
+{
+    new msg[512];
+    vformat(msg, charsmax(msg), fmt, 3);
+    CleanLog(msg);
     if (CVI(CV_CONSOLE))
     {
         log_to_file(file, "%s", msg);
         return;
     }
-    new path[128], date[32], line[560];
-    formatex(path, charsmax(path), "%s/%s", g_szLogsDir, file);
-    get_time("%m/%d/%Y - %H:%M:%S", date, charsmax(date));
-    formatex(line, charsmax(line), "L %s: %s^n", date, msg);
-    new f = fopen(path, "at");
+    new f = LogOpen(file);
     if (f)
     {
-        fputs(f, line);
+        LogPut(f, msg);
         fclose(f);
+    }
+}
+DebugLog(const fmt[], any:...)
+{
+    new msg[512];
+    vformat(msg, charsmax(msg), fmt, 2);
+    CleanLog(msg);
+    if (CVI(CV_CONSOLE))
+    {
+        log_to_file(DEBUG_FILE, "%s", msg);
+        return;
+    }
+    if (!g_hDebug)
+        g_hDebug = LogOpen(DEBUG_FILE);
+    if (g_hDebug)
+        LogPut(g_hDebug, msg);
+}
+bool:DebugActive()
+{
+    new Float:now = get_gametime();
+    for (new id = 1; id <= g_iMaxPlayers; id++)
+    {
+        if (g_fDebugUntil[id] > now)
+            return true;
+    }
+    return false;
+}
+DebugClose()
+{
+    if (g_hDebug)
+    {
+        fclose(g_hDebug);
+        g_hDebug = 0;
     }
 }
 FormatFrame(out[], len, moveType, msec, Float:pitch, Float:yaw, Float:fmove, Float:smove, buttons)
@@ -954,7 +1099,7 @@ DumpFrames(id, const prefix[])
     g_fLastDump[id] = now;
     new name[32], line[160];
     get_user_name(id, name, charsmax(name));
-    LogFile(DEBUG_FILE, "==== %s %s: last %d frames ====", prefix, name, g_iFrFill[id]);
+    DebugLog("==== %s %s: last %d frames ====", prefix, name, g_iFrFill[id]);
     new start = (g_iFrHead[id] - g_iFrFill[id] + FRAMES) % FRAMES;
     new f;
     for (new i = 0; i < g_iFrFill[id]; i++)
@@ -962,8 +1107,10 @@ DumpFrames(id, const prefix[])
         f = (start + i) % FRAMES;
         FormatFrame(line, charsmax(line), g_iFrMove[id][f], g_iFrMsec[id][f], g_fFrPitch[id][f],
             g_fFrYaw[id][f], g_fFrF[id][f], g_fFrS[id][f], g_iFrBtn[id][f]);
-        LogFile(DEBUG_FILE, "%s", line);
+        DebugLog("%s", line);
     }
+    if (!DebugActive())
+        DebugClose();
 }
 LogLine(id, const prefix[], const detail[])
 {
@@ -1198,7 +1345,7 @@ SaveVL(id)
         return;
     if (CVI(CV_REMEMBER) <= 0)
         return;
-    new data[256], len;
+    new data[384], len;
     new bool:any = false;
     for (new f = 1; f < DETECT_TOTAL; f++)
     {
@@ -1218,7 +1365,7 @@ LoadVL(id)
     if (is_user_bot(id) || is_user_hltv(id))
         return;
     BuildKey(id);
-    new data[256], ts;
+    new data[384], ts;
     if (!nvault_lookup(g_hVault, g_szKey[id], data, charsmax(data), ts))
         return;
     new age = get_systime() - ts;
@@ -1231,7 +1378,7 @@ LoadVL(id)
     new Float:cap   = CVF(CV_VL_KICK) - 1.0;
     new num[16], n, pos = 0, f = 1;
     new Float:v;
-    new line[192], len;
+    new line[320], len;
     new bool:found = false;
     len = formatex(line, charsmax(line), "VL restored (%d sec ago):", age);
     while (data[pos] && f < DETECT_TOTAL)
@@ -1723,6 +1870,30 @@ public plugin_init()
     RegCvar(CV_SETTINGS_CANCELS,      "ac_settings_cancels",      "3");
     RegCvar(CV_SETTINGS_WINDOW,       "ac_settings_window",       "600.0");
     RegCvar(CV_SETTINGS_VL,           "ac_settings_vl",           "30");
+    RegCvar(CV_WALL,                  "ac_wall",                  "1");
+    RegCvar(CV_WALL_SAMPLES,          "ac_wall_samples",          "20");
+    RegCvar(CV_WALL_PERCENT,          "ac_wall_percent",          "50");
+    RegCvar(CV_WALL_HIDDEN,           "ac_wall_hidden",           "1.5");
+    RegCvar(CV_WALL_WINDOW,           "ac_wall_window",           "180.0");
+    RegCvar(CV_WALL_VL,               "ac_wall_vl",               "40");
+    RegCvar(CV_NOSPREAD,              "ac_nospread",              "1");
+    RegCvar(CV_NOSPREAD_MIN,          "ac_nospread_min",          "0.2");
+    RegCvar(CV_NOSPREAD_SAMPLES,      "ac_nospread_samples",      "30");
+    RegCvar(CV_NOSPREAD_PERCENT,      "ac_nospread_percent",      "40");
+    RegCvar(CV_NOSPREAD_VL,           "ac_nospread_vl",           "50");
+    RegCvar(CV_KNIFE,                 "ac_knifebot",              "1");
+    RegCvar(CV_KNIFE_MS,              "ac_knifebot_ms",           "40");
+    RegCvar(CV_KNIFE_IDLE,            "ac_knifebot_idle",         "300");
+    RegCvar(CV_KNIFE_RANGE,           "ac_knifebot_range",        "64.0");
+    RegCvar(CV_KNIFE_SAMPLES,         "ac_knifebot_samples",      "10");
+    RegCvar(CV_KNIFE_PERCENT,         "ac_knifebot_percent",      "70");
+    RegCvar(CV_KNIFE_WINDOW,          "ac_knifebot_window",       "300.0");
+    RegCvar(CV_KNIFE_VL,              "ac_knifebot_vl",           "50");
+    RegCvar(CV_NOFLASH,               "ac_noflash",               "1");
+    RegCvar(CV_NOFLASH_COUNT,         "ac_noflash_count",         "3");
+    RegCvar(CV_NOFLASH_WINDOW,        "ac_noflash_window",        "600.0");
+    RegCvar(CV_NOFLASH_DIST,          "ac_noflash_dist",          "300.0");
+    RegCvar(CV_NOFLASH_VL,            "ac_noflash_vl",            "50");
     RegCvar(CV_PUNISH,                "ac_punish",                "1");
     RegCvar(CV_BAN_TIME,              "ac_ban_time",              "1440");
     RegCvar(CV_ADMIN_NOTIFY,          "ac_admin_notify",          "1");
@@ -1753,6 +1924,10 @@ public plugin_init()
     g_iWeightCv[DETECT_SLOWMO]     = CV_SLOWMO_VL;
     g_iWeightCv[DETECT_ROLL]       = CV_ROLL_VL;
     g_iWeightCv[DETECT_SETTINGS]   = CV_SETTINGS_VL;
+    g_iWeightCv[DETECT_WALLTRACK]  = CV_WALL_VL;
+    g_iWeightCv[DETECT_NOSPREAD]   = CV_NOSPREAD_VL;
+    g_iWeightCv[DETECT_KNIFEBOT]   = CV_KNIFE_VL;
+    g_iWeightCv[DETECT_NOFLASH]    = CV_NOFLASH_VL;
     register_concmd("amx_acstats", "cmd_Stats", ADMIN_BAN, "[name|#userid] - without argument lists all players");
     register_concmd("amx_acdebug", "cmd_Debug", ADMIN_RCON, "<name|#userid> [seconds]");
     register_concmd("amx_acreset", "cmd_Reset", ADMIN_RCON, "<name|#userid> - clear VL and samples");
@@ -1763,6 +1938,7 @@ public plugin_init()
     g_pFreezeTime = get_cvar_pointer("mp_freezetime");
     register_event("DeathMsg", "ev_Death", "a");
     register_event("Damage", "ev_Damage", "be", "2!0");
+    register_event("ScreenFade", "ev_ScreenFade", "be", "4=255", "5=255", "6=255", "7=255");
     g_hVault      = nvault_open(VAULT_NAME);
     g_iMaxPlayers = get_maxplayers();
     get_localinfo("amxx_logs", g_szLogsDir, charsmax(g_szLogsDir));
@@ -1793,6 +1969,7 @@ public plugin_cfg()
 }
 public plugin_end()
 {
+    DebugClose();
     if (g_hVault == INVALID_HANDLE)
         return;
     for (new id = 1; id <= g_iMaxPlayers; id++)
@@ -1905,6 +2082,14 @@ ResetAim(id)
     g_iSmRun[id]     = 0;
     g_iSmOn[id]      = 0;
     g_iSmOff[id]     = 0;
+    g_iWallTgt[id]   = 0;
+    g_iWallMs[id]    = 0;
+    g_iWallOnMs[id]  = 0;
+    g_fWallTurn[id]  = 0.0;
+    g_bKnifeIn[id]   = true;
+    g_bKnifeIdle[id] = false;
+    g_iLastWeapon[id] = 0;
+    g_iLastClip[id]   = 0;
 }
 ResetPlayer(id)
 {
@@ -2002,6 +2187,13 @@ ResetPlayer(id)
     g_iRwFill[id] = 0;
     g_bAlive[id]  = false;
     g_iTeam[id]   = 0;
+    g_fBlindFrom[id]  = 0.0;
+    g_fBlindUntil[id] = 0.0;
+    g_iBlindHits[id]  = 0;
+    if (g_iEnCacheId == id)
+        g_iEnCacheId = 0;
+    if (g_iVisId == id)
+        g_iVisId = 0;
     ResetAim(id);
     for (new f = 0; f < DETECT_TOTAL; f++)
     {
@@ -2031,7 +2223,7 @@ ResetPlayer(id)
 }
 LogSession(id)
 {
-    new line[320], len;
+    new line[384], len;
     new bool:found = false;
     len = formatex(line, charsmax(line), "max VL:");
     for (new f = 1; f < DETECT_TOTAL; f++)
@@ -2106,11 +2298,52 @@ public ev_RoundStart()
     g_bFreezeTime = false;
     g_fFreezeEnd  = get_gametime();
 }
+public ev_ScreenFade(id)
+{
+    if (id < 1 || id >= MAXP || !CVI(CV_NOFLASH) || g_bIgnore[id])
+        return;
+    new Float:hold = float(read_data(2)) / 4096.0;
+    if (hold < NOFLASH_MIN_HOLD)
+        return;
+    new Float:now = get_gametime();
+    g_fBlindFrom[id]  = now + float(g_iPing[id]) / 1000.0 + NOFLASH_LATENCY;
+    g_fBlindUntil[id] = now + hold - NOFLASH_END;
+    g_iBlindHits[id]  = 0;
+}
+CheckNoFlash(victim, Float:now)
+{
+    new wpn, hitzone;
+    new attacker = get_user_attacker(victim, wpn, hitzone);
+    if (attacker < 1 || attacker >= MAXP || attacker == victim || !is_user_connected(attacker))
+        return;
+    if (g_bIgnore[attacker] || g_bKicked[attacker])
+        return;
+    if (now < g_fBlindFrom[attacker] || now > g_fBlindUntil[attacker])
+        return;
+    if (wpn <= 0 || WeaponIn(wpn, BITS_NOGUN) || get_user_team(attacker) == get_user_team(victim))
+        return;
+    new Float:a[3], Float:v[3];
+    pev(attacker, pev_origin, a);
+    pev(victim, pev_origin, v);
+    new Float:dist = get_distance_f(a, v);
+    if (dist < CVF(CV_NOFLASH_DIST))
+        return;
+    if (++g_iBlindHits[attacker] != NOFLASH_HITS)
+        return;
+    new what[128];
+    formatex(what, charsmax(what), "noflash, %d+ hits on enemies %.0f+ units away while fully flashed, flashes",
+        NOFLASH_HITS, CVF(CV_NOFLASH_DIST));
+    CountFlag(attacker, ST_NOFLASH, DETECT_NOFLASH, CVI(CV_NOFLASH_COUNT), CVF(CV_NOFLASH_WINDOW), what);
+}
 public ev_Damage(id)
 {
-    if (id < 1 || id >= MAXP || CVF(CV_GCD_HIT) <= 0.0)
+    if (id < 1 || id >= MAXP)
         return;
-    HitGrace(id, get_gametime());
+    new Float:now = get_gametime();
+    if (CVF(CV_GCD_HIT) > 0.0)
+        HitGrace(id, now);
+    if (CVI(CV_NOFLASH))
+        CheckNoFlash(id, now);
 }
 public ev_Death()
 {
@@ -3180,10 +3413,46 @@ Float:LerpSec(id)
         lerp = 0.1;
     return lerp;
 }
-Float:AimError(id, const Float:angles[3], Float:now, &target, &bool:onTarget)
+PrepareEnemies(id, Float:now)
 {
-    target   = 0;
-    onTarget = false;
+    if (g_iEnCacheId == id && g_fEnCacheTime == now)
+        return;
+    g_iEnCacheId   = id;
+    g_fEnCacheTime = now;
+    new bool:rewind = CVI(CV_REWIND) != 0;
+    new Float:when  = now - float(g_iPing[id]) / 1000.0 - LerpSec(id);
+    new team = g_iTeam[id];
+    for (new e = 1; e <= g_iMaxPlayers; e++)
+    {
+        g_bEnOk[e] = (e != id && g_bAlive[e] && g_iTeam[e] != team);
+        if (!g_bEnOk[e])
+            continue;
+        if (rewind)
+            GetRewound(e, when, g_fEnOrg[e], g_bEnDuck[e]);
+        else
+        {
+            pev(e, pev_origin, g_fEnOrg[e]);
+            g_bEnDuck[e] = (pev(e, pev_flags) & FL_DUCKING) != 0;
+        }
+    }
+}
+bool:VisibleCached(id, target, const Float:eye[3], const Float:to[3], Float:now)
+{
+    if (g_iVisId == id && g_iVisTgt == target && g_fVisTime == now)
+        return g_bVisRes;
+    g_iVisId   = id;
+    g_iVisTgt  = target;
+    g_fVisTime = now;
+    g_bVisRes  = TraceClear(id, eye, to);
+    return g_bVisRes;
+}
+Float:AimError(id, const Float:angles[3], Float:now, &target, &bool:onTarget, &wallTarget, &Float:wallErr, &bool:wallOn)
+{
+    target     = 0;
+    onTarget   = false;
+    wallTarget = 0;
+    wallErr    = AIM_NONE;
+    wallOn     = false;
     new Float:eye[3], Float:dir[3];
     GetEye(id, eye);
     new Float:sp = floatsin(angles[0], degrees);
@@ -3193,12 +3462,8 @@ Float:AimError(id, const Float:angles[3], Float:now, &target, &bool:onTarget)
     dir[0] = cp * cy;
     dir[1] = cp * sy;
     dir[2] = -sp;
-    new bool:rewind = CVI(CV_REWIND) != 0;
-    new Float:when;
-    if (rewind)
-        when = now - float(g_iPing[id]) / 1000.0 - LerpSec(id);
-    new team = get_user_team(id);
-    new Float:org[3], Float:base[3], Float:q[3], Float:bestQ[3], Float:p[3];
+    PrepareEnemies(id, now);
+    new Float:base[3], Float:q[3], Float:bestQ[3], Float:p[3];
     new bool:duck;
     new Float:b = dir[2], Float:den = 1.0 - b * b;
     new Float:h, Float:w0[3], Float:d, Float:ez, Float:t, Float:s, Float:distSq, Float:dist, Float:err;
@@ -3206,18 +3471,12 @@ Float:AimError(id, const Float:angles[3], Float:now, &target, &bool:onTarget)
     new Float:bestDistSq, Float:bestAlong;
     for (new e = 1; e <= g_iMaxPlayers; e++)
     {
-        if (e == id || !g_bAlive[e] || g_iTeam[e] == team)
+        if (!g_bEnOk[e])
             continue;
-        if (rewind)
-            GetRewound(e, when, org, duck);
-        else
-        {
-            pev(e, pev_origin, org);
-            duck = (pev(e, pev_flags) & FL_DUCKING) != 0;
-        }
-        base[0] = org[0];
-        base[1] = org[1];
-        base[2] = org[2] + (duck ? -12.0 : -28.0);
+        duck = g_bEnDuck[e];
+        base[0] = g_fEnOrg[e][0];
+        base[1] = g_fEnOrg[e][1];
+        base[2] = g_fEnOrg[e][2] + (duck ? -12.0 : -28.0);
         h = duck ? 25.0 : 55.0;
         for (new i = 0; i < 3; i++)
             w0[i] = eye[i] - base[i];
@@ -3253,12 +3512,21 @@ Float:AimError(id, const Float:angles[3], Float:now, &target, &bool:onTarget)
             bestQ[2]   = q[2];
         }
     }
-    if (!target || best > AIM_MAX_ERR || !TraceClear(id, eye, bestQ))
+    if (!target || best > AIM_MAX_ERR)
     {
         target = 0;
         return AIM_NONE;
     }
-    onTarget = (bestDist <= CVF(CV_HIT_RADIUS));
+    new bool:on = (bestDist <= CVF(CV_HIT_RADIUS));
+    if (!VisibleCached(id, target, eye, bestQ, now))
+    {
+        wallTarget = target;
+        wallErr    = best;
+        wallOn     = on;
+        target     = 0;
+        return AIM_NONE;
+    }
+    onTarget = on;
     return best;
 }
 Float:GcdStep(id, buttons)
@@ -3295,12 +3563,10 @@ HitGrace(id, Float:now)
     if (until > g_fHitUntil[id])
         g_fHitUntil[id] = until;
 }
-bool:HitView(id, buttons, Float:now)
+bool:HitView(id, buttons, Float:now, const Float:punch[3])
 {
     if (CVF(CV_GCD_HIT) <= 0.0)
         return false;
-    new Float:punch[3];
-    pev(id, pev_punchangle, punch);
     new Float:len = floatabs(punch[0]) + floatabs(punch[1]) + floatabs(punch[2]);
     new bool:shooting = ((buttons | g_iLastButtons[id]) & IN_ATTACK) != 0;
     if (!shooting && (len > g_fHitPunch[id] + HIT_PUNCH_MIN
@@ -3322,10 +3588,8 @@ CheckGcd(id, Float:dyaw, buttons, Float:err)
         CheckStreamFlag(id, ST_GCD, DETECT_GCD, CVI(CV_GCD_SAMPLES), CVI(CV_GCD_PERCENT),
             context ? "aim gcd near enemy, off-step turns" : "aim gcd, off-step turns", 0.0, VERIFY_GCD);
 }
-CheckRecoil(id, Float:pitch, buttons, weapon)
+CheckRecoil(id, Float:pitch, buttons, weapon, const Float:punch[3])
 {
-    new Float:punch[3];
-    pev(id, pev_punchangle, punch);
     if ((buttons & IN_ATTACK) && WeaponIn(weapon, BITS_AUTO) && g_bHasPunch[id] && g_iAngHist[id] > 0)
     {
         new Float:dPunch = punch[0] - g_fLastPunch[id];
@@ -3620,6 +3884,102 @@ CheckAutofire(id, buttons, weapon, msec)
         CheckStreamFlag(id, ST_AUTOFIRE, DETECT_AUTOFIRE, CVI(CV_AUTOFIRE_SAMPLES), CVI(CV_AUTOFIRE_PERCENT),
             "autofire, equal click pattern");
 }
+CheckWall(id, wt, Float:werr, bool:won, Float:dBC, msec, Float:now)
+{
+    if (!wt)
+    {
+        g_iWallTgt[id] = 0;
+        return;
+    }
+    if (wt != g_iWallTgt[id])
+    {
+        g_iWallTgt[id]   = wt;
+        g_fWallSince[id] = now;
+        return;
+    }
+    if (msec <= 0 || werr > WALL_FOV)
+        return;
+    if (now - g_fWallSince[id] < CVF(CV_WALL_HIDDEN) + float(g_iPing[id]) / 1000.0)
+        return;
+    new Float:vel[3];
+    pev(wt, pev_velocity, vel);
+    if (vel[0] * vel[0] + vel[1] * vel[1] < WALL_MIN_SPEED * WALL_MIN_SPEED)
+        return;
+    g_iWallMs[id]   += msec;
+    g_fWallTurn[id] += dBC;
+    if (won)
+        g_iWallOnMs[id] += msec;
+    if (g_iWallMs[id] < WALL_BUCKET_MS)
+        return;
+    new bool:turned = (g_fWallTurn[id] * 1000.0 >= WALL_MIN_TURN * float(g_iWallMs[id]));
+    new bool:bad    = turned && (g_iWallOnMs[id] * 100 >= g_iWallMs[id] * WALL_BUCKET_BAD);
+    g_iWallMs[id]   = 0;
+    g_iWallOnMs[id] = 0;
+    g_fWallTurn[id] = 0.0;
+    PushEvent(id, ST_WALL, bad);
+    if (bad)
+        CheckStreamFlag(id, ST_WALL, DETECT_WALLTRACK, CVI(CV_WALL_SAMPLES), CVI(CV_WALL_PERCENT),
+            "wallhack, crosshair tracks a hidden moving enemy, 0.5 sec parts", CVF(CV_WALL_WINDOW));
+}
+CheckNoSpread(id, const Float:angles[3], Float:dBC, buttons, msec)
+{
+    if ((buttons | g_iLastButtons[id]) & (IN_LEFT | IN_RIGHT))
+        return;
+    if (msec <= 0 || msec > NOSPREAD_MSEC || g_iLastMsec[id] <= 0 || g_iLastMsec[id] > NOSPREAD_MSEC
+        || g_iLastMsecA[id] <= 0 || g_iLastMsecA[id] > NOSPREAD_MSEC)
+        return;
+    new Float:dAB = g_fDeltaB[id];
+    new Float:mn  = (dAB < dBC) ? dAB : dBC;
+    new Float:dAC = AngleDist(angles[0], angles[1], g_fAngA[id][0], g_fAngA[id][1]);
+    new bool:bad  = (mn >= CVF(CV_NOSPREAD_MIN) && mn <= NOSPREAD_MAX && dAC <= NOSPREAD_RETURN * mn);
+    PushEvent(id, ST_NOSPREAD, bad);
+    if (bad)
+        CheckStreamFlag(id, ST_NOSPREAD, DETECT_NOSPREAD, CVI(CV_NOSPREAD_SAMPLES), CVI(CV_NOSPREAD_PERCENT),
+            "nospread, one-frame view shift on shot frames");
+}
+CheckKnife(id, buttons, Float:now)
+{
+    new atk = buttons & (IN_ATTACK | IN_ATTACK2);
+    new bool:press = (atk != 0 && !(g_iLastButtons[id] & (IN_ATTACK | IN_ATTACK2)));
+    new Float:org[3], Float:dx, Float:dy, Float:dz;
+    pev(id, pev_origin, org);
+    PrepareEnemies(id, now);
+    new Float:range = CVF(CV_KNIFE_RANGE);
+    range *= range;
+    new bool:inRange = false;
+    for (new e = 1; e <= g_iMaxPlayers; e++)
+    {
+        if (!g_bEnOk[e])
+            continue;
+        dx = g_fEnOrg[e][0] - org[0];
+        dy = g_fEnOrg[e][1] - org[1];
+        dz = g_fEnOrg[e][2] - org[2];
+        if (dx * dx + dy * dy + dz * dz <= range)
+        {
+            inRange = true;
+            break;
+        }
+    }
+    if (inRange && !g_bKnifeIn[id])
+    {
+        g_iKnifeEnter[id] = g_iClock[id];
+        g_bKnifeIdle[id]  = (g_iClock[id] - g_iKnifeLastAtk[id] >= CVI(CV_KNIFE_IDLE));
+    }
+    g_bKnifeIn[id] = inRange;
+    if (atk)
+        g_iKnifeLastAtk[id] = g_iClock[id];
+    if (!inRange || !press || !g_bKnifeIdle[id])
+        return;
+    g_bKnifeIdle[id] = false;
+    new allow = CVI(CV_KNIFE_MS);
+    if (!CVI(CV_REWIND))
+        allow += g_iPing[id] + floatround(LerpSec(id) * 1000.0);
+    new bool:hit = (g_iClock[id] - g_iKnifeEnter[id] <= allow);
+    PushEvent(id, ST_KNIFE, hit);
+    if (hit)
+        CheckStreamFlag(id, ST_KNIFE, DETECT_KNIFEBOT, CVI(CV_KNIFE_SAMPLES), CVI(CV_KNIFE_PERCENT),
+            "knifebot, instant attacks when an enemy enters knife range", CVF(CV_KNIFE_WINDOW));
+}
 public fw_CmdStart(id, uc_handle, seed)
 {
     if (id < 1 || id >= MAXP || g_bIgnore[id] || g_bKicked[id])
@@ -3632,7 +3992,8 @@ public fw_CmdStart(id, uc_handle, seed)
     }
     new msec      = get_uc(uc_handle, UC_Msec);
     new buttons   = get_uc(uc_handle, UC_Buttons);
-    new weapon    = get_user_weapon(id);
+    new clip, ammo;
+    new weapon    = get_user_weapon(id, clip, ammo);
     new Float:now = get_gametime();
     if (!g_bWasAlive[id])
     {
@@ -3677,13 +4038,16 @@ public fw_CmdStart(id, uc_handle, seed)
         new Float:roll = NormalizeAngle(angles[2]);
         if (floatabs(roll) > CVF(CV_ROLL_LIMIT))
         {
-        g_iRollCount[id]++;
-        g_fLastBadRoll[id] = NormalizeAngle(angles[2]);
             g_iRollCount[id]++;
             g_fLastBadRoll[id] = roll;
         }
     }
-    new bool:hitView = HitView(id, buttons, now);
+    new bool:shot = (weapon == g_iLastWeapon[id] && clip >= 0 && clip < g_iLastClip[id]);
+    g_iLastWeapon[id] = weapon;
+    g_iLastClip[id]   = clip;
+    new Float:punch[3];
+    pev(id, pev_punchangle, punch);
+    new bool:hitView = HitView(id, buttons, now, punch);
     new moveType = UpdateGround(id, msec);
     TrackButton(id, BTN_JUMP, buttons, moveType, msec);
     TrackButton(id, BTN_DUCK, buttons, moveType, msec);
@@ -3707,7 +4071,7 @@ public fw_CmdStart(id, uc_handle, seed)
         g_fLastBadPitch[id] = angles[0];
     }
     if (CVI(CV_RECOIL) && !grace)
-        CheckRecoil(id, angles[0], buttons, weapon);
+        CheckRecoil(id, angles[0], buttons, weapon, punch);
     if (CVI(CV_AUTOSTOP) && !grace && moveType != MOVE_OTHER)
         CheckAutostop(id, fmove, smove, buttons, now);
     new Float:dBC  = 0.0;
@@ -3722,10 +4086,19 @@ public fw_CmdStart(id, uc_handle, seed)
     new Float:err = AIM_NONE;
     new target = 0;
     new bool:onTarget = false;
+    new wallTarget = 0;
+    new Float:wallErr = AIM_NONE;
+    new bool:wallOn = false;
     new bool:gun = (weapon > 0 && !WeaponIn(weapon, BITS_NOGUN));
-    if (gun && !grace && !g_bLag[id] && (CVI(CV_TRIGGER) || CVI(CV_SNAP) || CVI(CV_SILENT)
+    if (gun && !grace && !g_bLag[id] && (CVI(CV_TRIGGER) || CVI(CV_SNAP) || CVI(CV_SILENT) || CVI(CV_WALL)
         || CVI(CV_SMOOTH) || (CVI(CV_GCD) && CVI(CV_GCD_CONTEXT))))
-        err = AimError(id, angles, now, target, onTarget);
+        err = AimError(id, angles, now, target, onTarget, wallTarget, wallErr, wallOn);
+    if (CVI(CV_WALL))
+        CheckWall(id, wallTarget, wallErr, wallOn, dBC, msec, now);
+    if (weapon == CSW_KNIFE && CVI(CV_KNIFE) && !grace && !g_bLag[id])
+        CheckKnife(id, buttons, now);
+    else
+        g_bKnifeIn[id] = true;
     if (CVI(CV_TRIGGER) && !grace && !g_bLag[id])
         CheckTrigger(id, onTarget, buttons, (dBC > g_fDeltaB[id]) ? dBC : g_fDeltaB[id]);
     if (buttons & IN_ATTACK)
@@ -3743,6 +4116,8 @@ public fw_CmdStart(id, uc_handle, seed)
             CheckSmooth(id, dpitch, dyaw, buttons, err);
         if (g_iAngHist[id] >= 3 && (CVI(CV_SNAP) || CVI(CV_SILENT)) && !grace && gun)
             CheckSnap(id, angles, dBC, buttons, err, fmove, smove, msec);
+        if (shot && g_iAngHist[id] >= 3 && CVI(CV_NOSPREAD) && !grace && gun && !g_bLag[id])
+            CheckNoSpread(id, angles, dBC, buttons, msec);
     }
     if (moveType != MOVE_AIR)
     {
@@ -3755,9 +4130,9 @@ public fw_CmdStart(id, uc_handle, seed)
         new name[32], line[160];
         get_user_name(id, name, charsmax(name));
         FormatFrame(line, charsmax(line), moveType, msec, angles[0], angles[1], fmove, smove, buttons);
-        LogFile(DEBUG_FILE, "%s | %s dyaw=%.3f dpitch=%.3f aimerr=%.2f%s%s%s tgt=%d gf=%d", name, line, dyaw, dpitch,
+        DebugLog("%s | %s dyaw=%.3f dpitch=%.3f aimerr=%.2f%s%s%s%s%s tgt=%d gf=%d", name, line, dyaw, dpitch,
             (err >= AIM_NONE) ? -1.0 : err, onTarget ? " ON" : "", hitView ? " HIT" : "", g_bNkWall[id] ? " WALL" : "",
-            target, g_iGroundFrames[id]);
+            wallOn ? " BEHIND" : "", shot ? " SHOT" : "", target ? target : wallTarget, g_iGroundFrames[id]);
     }
     g_iLastSideDir[id] = SideDir(smove);
     g_fAngA[id][0] = g_fAngB[id][0];
@@ -3805,9 +4180,11 @@ public task_SecondCheck()
     new jitLimit        = CVI(CV_LAG_JITTER);
     new players[32], num, id, ping, loss, s, jitter;
     new speedBad, spinBad, pitchSum, maxMsec, sumMsec, sumReal, valid;
-    new lagBad, slowBad, rollSum, minPackets;
+    new lagBad, slowBad, rollSum, minPackets, fpsBad, maxFps;
     new Float:avg, Float:minRatio;
     new detail[160];
+    if (g_hDebug && !DebugActive())
+        DebugClose();
     get_players(players, num, "ch");
     for (new i = 0; i < num; i++)
     {
@@ -3878,6 +4255,16 @@ public task_SecondCheck()
                 spinBad, secs, spinLimit);
             AddViolation(id, DETECT_SPIN, detail, float(secs));
         }
+        if (CVI(CV_FPS))
+        {
+            FpsStats(id, secs, CVI(CV_FPS_MAX), fpsBad, maxFps);
+            if (fpsBad >= CVI(CV_FPS_WARNS))
+            {
+                formatex(detail, charsmax(detail), "fps over limit: %d/%d sec over %d fps, max %d",
+                    fpsBad, secs, CVI(CV_FPS_MAX), maxFps);
+                AddViolation(id, DETECT_FPS, detail, float(secs));
+            }
+        }
         if (!CVI(CV_FAKELAG) && !CVI(CV_SLOWMO) && !CVI(CV_ROLL))
             continue;
         NetStats(id, secs, CVI(CV_FAKELAG_PPS), CVI(CV_FAKELAG_FPS), CVF(CV_SLOWMO_RATIO), CVI(CV_SLOWMO_FRAMES),
@@ -3904,7 +4291,7 @@ public task_SecondCheck()
 }
 ListPlayers(id)
 {
-    new players[32], num, pl, name[32], line[256], len, ping, loss;
+    new players[32], num, pl, name[32], line[384], len, ping, loss;
     new Float:total;
     get_players(players, num, "ch");
     console_print(id, "[AC] %d players, punish mode %d (0 = log, 1 = kick, 2 = ban), kick at VL %.0f",
@@ -3964,6 +4351,12 @@ public cmd_Stats(id, level, cid)
             w = CVF(CV_HS_WINDOW);
         else if (st == ST_AUTOSTOP)
             w = CVF(CV_AUTOSTOP_WINDOW);
+        else if (st == ST_WALL)
+            w = CVF(CV_WALL_WINDOW);
+        else if (st == ST_KNIFE)
+            w = CVF(CV_KNIFE_WINDOW);
+        else if (st == ST_NOFLASH)
+            w = CVF(CV_NOFLASH_WINDOW);
         else if (st == ST_BHOP || st == ST_GSTRAFE || (st >= ST_BHOP_EXACT && st <= ST_DD_SPAM))
             w = jumpWindow;
         else
@@ -4005,6 +4398,9 @@ public cmd_Stats(id, level, cid)
     console_print(id, "[AC] snaps %d, silent %d (strong %d/%d%s), smooth %d, autostop frames %d, headshots %d/%d kills",
         h[ST_SNAP], h[ST_SILENT], h[ST_SILENT_STRONG], silentNeed, silentState,
         h[ST_SMOOTH], h[ST_AUTOSTOP], h[ST_HS], t[ST_HS]);
+    console_print(id, "[AC] wall tracking %d/%d, nospread %d/%d shots, knifebot %d/%d, noflash flashes %d/%d",
+        h[ST_WALL], t[ST_WALL], h[ST_NOSPREAD], t[ST_NOSPREAD], h[ST_KNIFE], t[ST_KNIFE], h[ST_NOFLASH],
+        CVI(CV_NOFLASH_COUNT));
     console_print(id, "[AC] last %d sec: speed %d bad (max %d msec, avg x%.2f), spin %d bad, pitch %d frames, fps %d bad (max %d)",
         secs, speedBad, maxMsec, avg, spinBad, pitchSum, fpsBad, maxFps);
     new lagBad, slowBad, rollSum, minPackets;
@@ -4021,7 +4417,7 @@ public cmd_Stats(id, level, cid)
     console_print(id, "[AC] sens %.3f, m_yaw %.4f, m_filter %.0f, m_customaccel %.0f, ex_interp %.3f",
         g_fCl[target][CL_SENS], g_fCl[target][CL_MYAW], g_fCl[target][CL_MFILTER],
         g_fCl[target][CL_MACCEL], g_fCl[target][CL_INTERP]);
-    new line[256], len;
+    new line[384], len;
     len = formatex(line, charsmax(line), "[AC] VL:");
     for (new f = 1; f < DETECT_TOTAL; f++)
     {
