@@ -32,6 +32,13 @@
  *   data/simple_anticheat_bans.txt     - ban database \ база банов
  *   data/lang/simple_anticheat_ban.txt - chat messages (en / ru) \ сообщения в чат (en / ru)
  *   logs/anticheat_ban.log             - bans and matches \ баны и совпадения
+ *
+ * 1.0.1 \ 1.0.1:
+ *   - The similarity search reads only the PC parts, the expiry and the IP of a ban \ Поиск похожих отпечатков читает только части ПК, срок и IP бана
+ *     (separate arrays) instead of copying the whole ban record for every ban. \ (отдельные массивы), а не копирует целую запись для каждого бана.
+ *   - Ban ids are never reused: after an unban or the cleanup of expired bans \ ID банов больше не используются повторно: после разбана или очистки истёкших
+ *     the next id is kept in the ban file ("#next N"), so linked bans (parent #id) \ банов следующий ID хранится в файле ("#next N"), поэтому связанные баны (parent #id)
+ *     can no longer point to a new, unrelated ban. \ больше не могут указывать на новый, посторонний бан.
  */
  
 #include <amxmodx>
@@ -39,16 +46,13 @@
 #include <cellarray>
 #include <celltrie>
 #pragma dynamic 32768
-
 #define PLUGIN  "Simple AntiCheat: Fingerprint Ban"
-#define VERSION "1.0.0"
+#define VERSION "1.0.1"
 #define AUTHOR  "Rust"
-
 #define MAXP            33
 #define TASK_QUERY      6100
 #define TASK_QTIMEOUT   6200
 #define TASK_BAN        6300
-
 #define CFG_FILE        "simple_anticheat_ban.cfg"
 #define LIST_FILE       "simple_anticheat_ban.ini"
 #define BAN_FILE        "simple_anticheat_bans.txt"
@@ -93,6 +97,8 @@ new Trie:g_tIgnoreName;
 new Trie:g_tIgnoreValue;
 new Array:g_aBans;
 new Array:g_aBanExpiry;
+new Array:g_aBanComp;
+new Array:g_aBanIp;
 new Trie:g_tIndex;
 new g_iNextId = 1;
 new g_Rec[BanRec];
@@ -141,14 +147,12 @@ new const g_szDefComp[][] =
     "cl_crosshair_color", "cl_crosshair_size", "cl_dynamiccrosshair", "hud_fastswitch",
     "cl_logocolor", "cl_logofile", "con_color", "@model", "@_vgui_menus", "@lang"
 };
-
 public plugin_natives()
 {
     register_library("simple_anticheat_ban");
     register_native("sac_fp_ban", "native_fp_ban");
     register_native("sac_fp_get_match", "native_fp_get_match");
 }
-
 public plugin_init()
 {
     register_plugin(PLUGIN, VERSION, AUTHOR);
@@ -181,14 +185,12 @@ public plugin_init()
     g_pcQueryTimeout  = register_cvar("acb_query_timeout",   "12.0");
     g_pcKickMsg       = register_cvar("acb_kick_msg",        DEF_KICK_MSG);
     g_pcContact       = register_cvar("acb_contact",         "");
-
     register_concmd("amx_acban",       "cmd_Ban",     ADMIN_BAN,  "<name|#userid> [minutes] [reason] - fingerprint ban");
     register_concmd("amx_acunban",     "cmd_Unban",   ADMIN_BAN,  "<ban id> - remove a fingerprint ban");
     register_concmd("amx_acbanlist",   "cmd_List",    ADMIN_BAN,  "[page] - list of fingerprint bans");
     register_concmd("amx_acbaninfo",   "cmd_Info",    ADMIN_BAN,  "<ban id> - all data of a ban");
     register_concmd("amx_acfp",        "cmd_Fp",      ADMIN_BAN,  "<name|#userid> - collected fingerprint of a player");
     register_concmd("amx_acbanreload", "cmd_Reload",  ADMIN_RCON, "- reload lists and bans");
-
     g_tCompIdx     = TrieCreate();
     g_tCommon      = TrieCreate();
     g_tIgnoreName  = TrieCreate();
@@ -196,12 +198,12 @@ public plugin_init()
     g_tIndex       = TrieCreate();
     g_aBans        = ArrayCreate(BanRec, 64);
     g_aBanExpiry   = ArrayCreate(1, 64);
-
+    g_aBanComp     = ArrayCreate(MAX_COMP, 64);
+    g_aBanIp       = ArrayCreate(16, 64);
     get_localinfo("amxx_datadir", g_szDataDir, charsmax(g_szDataDir));
     if (!g_szDataDir[0])
         copy(g_szDataDir, charsmax(g_szDataDir), "addons/amxmodx/data");
 }
-
 public plugin_cfg()
 {
     new dir[128], path[192];
@@ -222,7 +224,6 @@ public plugin_cfg()
     if (!LibraryExists("simple_anticheat", LibType_Library))
         log_amx("[ACB] simple_anticheat.amxx (1.5.2+) is not loaded: only matches and manual bans work / античит не загружен: работают только совпадения и ручные баны");
 }
-
 public plugin_end()
 {
     for (new id = 1; id < MAXP; id++)
@@ -247,7 +248,6 @@ SafeMsg(str[])
             str[i] = ' ';
     }
 }
-
 bool:IsNumStr(const s[])
 {
     new i = 0, digits = 0, dots = 0;
@@ -321,7 +321,6 @@ FnvStr(const s[], h)
     }
     return h;
 }
-
 FnvChar(c, h)
 {
     h ^= (c & 0xFF);
@@ -348,13 +347,11 @@ Hash64(const s[], out[])
     Hex32(FnvStr(s, -2128831035), out, 0);
     Hex32(FnvStr(s, 19088743), out, 8);
 }
-
 AddStr(buf[], &len, max, const s[])
 {
     if (len < max)
         len += copy(buf[len], max - len, s);
 }
-
 AddChar(buf[], &len, max, c)
 {
     if (len < max)
@@ -464,7 +461,6 @@ bool:IsUniqueAuth(const auth[])
         return false;
     return true;
 }
-
 bool:IsImmune(id)
 {
     return (get_pcvar_num(g_pcImmunity) && (get_user_flags(id) & ADMIN_IMMUNITY));
@@ -475,7 +471,6 @@ ExpireFrom(minutes)
         return 0;
     return get_systime() + minutes * 60;
 }
-
 FormatLeft(expire, out[], len)
 {
     if (expire == 0)
@@ -493,7 +488,6 @@ FormatLeft(expire, out[], len)
     else
         formatex(out, len, "%dm", left);
 }
-
 LogText(const fmt[], any:...)
 {
     new msg[1024];
@@ -501,7 +495,6 @@ LogText(const fmt[], any:...)
     CleanStr(msg);
     log_to_file(LOG_FILE, "%s", msg);
 }
-
 LogPlayer(id, const prefix[], const detail[])
 {
     LogText("%s %s <%s> <%s> | %s", prefix, g_szName[id], g_szAuth[id], g_szIp[id], detail);
@@ -519,12 +512,10 @@ NotifyAdmins(const key[], id, banId, const why[])
             client_print(admin, print_chat, "%L", admin, key, g_szName[id], banId, why);
     }
 }
-
 BanFilePath(out[], len)
 {
     formatex(out, len, "%s/%s", g_szDataDir, BAN_FILE);
 }
-
 AddMatchKey(const key[])
 {
     if (g_iMatchCount >= MAX_MATCH || !key[0])
@@ -565,7 +556,6 @@ AddComp(const name[])
     TrieSetCell(g_tCompIdx, low, idx);
     return idx;
 }
-
 AddCommon(idx, const value[])
 {
     new v[VAL_LEN], key[VAL_LEN + 8];
@@ -573,7 +563,6 @@ AddCommon(idx, const value[])
     formatex(key, charsmax(key), "%d:%s", idx, v);
     TrieSetCell(g_tCommon, key, 1);
 }
-
 LoadLists()
 {
     g_iCompCount  = 0;
@@ -583,7 +572,6 @@ LoadLists()
     TrieClear(g_tCommon);
     TrieClear(g_tIgnoreName);
     TrieClear(g_tIgnoreValue);
-
     new dir[128], path[192];
     get_configsdir(dir, charsmax(dir));
     formatex(path, charsmax(path), "%s/%s", dir, LIST_FILE);
@@ -662,7 +650,6 @@ LoadLists()
     if (field[0])
         AddMatchKey(field);
 }
-
 ResetPlayer(id)
 {
     g_bIgnore[id]    = false;
@@ -683,7 +670,6 @@ ResetPlayer(id)
     g_szPendReason[id][0] = 0;
     g_szPendAdmin[id][0]  = 0;
 }
-
 ResetPc(id)
 {
     remove_task(TASK_QUERY + id);
@@ -712,7 +698,6 @@ bool:IsRare(idx, const v[])
         return false;
     return true;
 }
-
 SetComp(id, idx, const v[])
 {
     copy(g_szCompVal[id][idx], charsmax(g_szCompVal[][]), v);
@@ -834,28 +819,38 @@ IndexRec(idx)
         AddKey(key, idx, expire);
     }
 }
-
 StoreBan()
 {
     new idx = ArraySize(g_aBans);
     ArrayPushArray(g_aBans, g_Rec);
     ArrayPushCell(g_aBanExpiry, g_Rec[br_Expire]);
+    ArrayPushArray(g_aBanComp, g_Rec[br_Comp]);
+    ArrayPushString(g_aBanIp, g_Rec[br_Ip]);
     IndexRec(idx);
 }
 LoadBans()
 {
     ArrayClear(g_aBans);
     ArrayClear(g_aBanExpiry);
+    ArrayClear(g_aBanComp);
+    ArrayClear(g_aBanIp);
     TrieClear(g_tIndex);
+    new keepNext = g_iNextId;
     g_iNextId = 1;
     new path[192];
     BanFilePath(path, charsmax(path));
     if (!file_exists(path))
+    {
+        if (g_iNextId < keepNext)
+            g_iNextId = keepNext;
         return 0;
+    }
     new f = fopen(path, "rt");
     if (!f)
     {
         log_amx("[ACB] can not open %s", path);
+        if (g_iNextId < keepNext)
+            g_iNextId = keepNext;
         return 0;
     }
     new num[16], item[96], k[32], v[VAL_LEN + 4], pos, l, comp;
@@ -867,6 +862,13 @@ LoadBans()
         l = strlen(g_szLine);
         while (l > 0 && (g_szLine[l - 1] == 10 || g_szLine[l - 1] == 13))
             g_szLine[--l] = 0;
+        if (equal(g_szLine, "#next ", 6))
+        {
+            l = str_to_num(g_szLine[6]);
+            if (l > g_iNextId)
+                g_iNextId = l;
+            continue;
+        }
         if (!g_szLine[0] || g_szLine[0] == ';' || g_szLine[0] == '#')
             continue;
         arrayset(g_Rec, 0, BanRec);
@@ -906,6 +908,8 @@ LoadBans()
         StoreBan();
     }
     fclose(f);
+    if (g_iNextId < keepNext)
+        g_iNextId = keepNext;
     return expired;
 }
 RewriteBans(skipId)
@@ -924,12 +928,13 @@ RewriteBans(skipId)
         fclose(fin);
         return;
     }
-    new now = get_systime(), id, expire;
+    new now = get_systime(), id, expire, l;
+    new bool:nl = true;
     while (!feof(fin))
     {
         g_szLine[0] = 0;
         fgets(fin, g_szLine, charsmax(g_szLine));
-        if (!g_szLine[0])
+        if (!g_szLine[0] || equal(g_szLine, "#next", 5))
             continue;
         if (g_szLine[0] != ';' && g_szLine[0] != '#' && g_szLine[0] != 10 && g_szLine[0] != 13)
         {
@@ -941,7 +946,13 @@ RewriteBans(skipId)
                 continue;
         }
         fputs(fout, g_szLine);
+        l = strlen(g_szLine);
+        nl = (l > 0 && g_szLine[l - 1] == 10);
     }
+    if (!nl)
+        fputs(fout, "^n");
+    formatex(g_szLine, charsmax(g_szLine), "#next %d^n", g_iNextId);
+    fputs(fout, g_szLine);
     fclose(fin);
     fclose(fout);
     delete_file(path);
@@ -976,7 +987,6 @@ CreateBan(id, expire, const reason[], const admin[], parent)
     }
     for (new c = 0; c < g_iCompCount; c++)
         g_Rec[br_Comp + c] = g_iCompHash[id][c];
-
     StoreBan();
     len = formatex(g_szLine, charsmax(g_szLine), "%d%c%d%c%d%c%d%c%s%c%s%c%s%c%s%c%s%c%s%c%s%c",
         g_Rec[br_Id], SEP_FIELD, g_Rec[br_Created], SEP_FIELD, g_Rec[br_Expire], SEP_FIELD,
@@ -993,7 +1003,6 @@ CreateBan(id, expire, const reason[], const admin[], parent)
         AddChar(g_szLine, len, charsmax(g_szLine), SEP_ITEM);
     }
     AddChar(g_szLine, len, charsmax(g_szLine), 10);
-
     new path[192];
     BanFilePath(path, charsmax(path));
     new bool:fresh = !file_exists(path);
@@ -1010,7 +1019,6 @@ CreateBan(id, expire, const reason[], const admin[], parent)
     }
     else
         log_amx("[ACB] can not write %s", path);
-
     new left[32], answered = 0;
     for (new c = 0; c < g_iCompCount; c++)
     {
@@ -1104,14 +1112,12 @@ FindSimilar(id, &bestPct, &bestMatched, &bestCompared)
     bestPct = 0;
     bestMatched = 0;
     bestCompared = 0;
-
     new n = ArraySize(g_aBans);
     new minCmp  = max(1, get_pcvar_num(g_pcPcMin));
     new rareMin = get_pcvar_num(g_pcPcRare);
     
     if (!n || g_iRareOwn[id] < rareMin || g_iCompCount < minCmp)
         return -1;
-
     new knownParts[MAX_COMP], knownCount;
     for (new part = 0; part < g_iCompCount; part++)
     {
@@ -1120,23 +1126,25 @@ FindSimilar(id, &bestPct, &bestMatched, &bestCompared)
     }
     if (knownCount < minCmp)
         return -1;
-
     new pct     = get_pcvar_num(g_pcPcPercent);
     new pctIp   = get_pcvar_num(g_pcPcPercentIp);
     new bool:matchIp = (get_pcvar_num(g_pcIpMode) >= 2 && g_szIp[id][0] != 0);
-    new best = -1, compared, matched, rare, need, part, banHash;
+    new best = -1, compared, matched, rare, need, part, banHash, expire, score;
+    new now = get_systime();
+    new comps[MAX_COMP], ip[16];
     for (new i = 0; i < n; i++)
     {
-        ArrayGetArray(g_aBans, i, g_Rec);
-        if (g_Rec[br_Expire] && g_Rec[br_Expire] <= get_systime())
+        expire = ArrayGetCell(g_aBanExpiry, i);
+        if (expire && expire <= now)
             continue;
+        ArrayGetArray(g_aBanComp, i, comps);
         compared = 0;
         matched  = 0;
         rare     = 0;
         for (new c = 0; c < knownCount; c++)
         {
             part = knownParts[c];
-            banHash = g_Rec[br_Comp + part];
+            banHash = comps[part];
             if (!banHash)
                 continue;
             compared++;
@@ -1149,8 +1157,14 @@ FindSimilar(id, &bestPct, &bestMatched, &bestCompared)
         }
         if (compared < minCmp || rare < rareMin)
             continue;
-        need = (matchIp && equal(g_szIp[id], g_Rec[br_Ip])) ? pctIp : pct;
-        new score = matched * 100;
+        need = pct;
+        if (matchIp)
+        {
+            ArrayGetString(g_aBanIp, i, ip, charsmax(ip));
+            if (equal(g_szIp[id], ip))
+                need = pctIp;
+        }
+        score = matched * 100;
         if (score < need * compared)
             continue;
         score /= compared;
@@ -1216,7 +1230,6 @@ Enforce(id, idx, const why[])
     LogPlayer(id, "[Match]", detail);
     if (get_pcvar_num(g_pcNotify))
         client_print(0, print_chat, "%L", LANG_PLAYER, "ACB_MATCH", g_szName[id], rec[br_Id], why);
-
     new reason[96];
     formatex(reason, charsmax(reason), "Ban evasion #%d (%s)", rec[br_Id], why);
     new chain = get_pcvar_num(g_pcChain);
@@ -1285,12 +1298,10 @@ QueueBan(id, expire, const reason[], const admin[], parent, showId, Float:wait)
     if (g_bPending[id])
         set_task(wait, "task_FinalizeBan", TASK_BAN + id);
 }
-
 public task_FinalizeBan(taskid)
 {
     FinalizeBan(taskid - TASK_BAN, true);
 }
-
 FinalizeBan(id, bool:kick)
 {
     if (id < 1 || id >= MAXP || !g_bPending[id])
@@ -1305,7 +1316,6 @@ FinalizeBan(id, bool:kick)
     if (kick)
         KickBanned(id, show, g_szPendReason[id], g_iPendExpire[id]);
 }
-
 KickBanned(id, banId, const reason[], expire)
 {
     if (!is_user_connected(id) && !is_user_connecting(id))
@@ -1326,7 +1336,6 @@ KickBanned(id, banId, const reason[], expire)
     trim(msg);
     server_cmd("kick #%d ^"%s^"", get_user_userid(id), msg);
 }
-
 StartQueries(id)
 {
     if (g_bPcStarted[id] || g_bIgnore[id] || !is_user_connected(id))
@@ -1342,7 +1351,6 @@ StartQueries(id)
     }
     SendBatch(id);
 }
-
 public task_StartQueries(taskid)
 {
     StartQueries(taskid - TASK_QUERY);
@@ -1380,12 +1388,10 @@ SendBatch(id)
         set_task(timeout, "task_QueryTimeout", TASK_QTIMEOUT + id);
     }
 }
-
 public task_SendBatch(taskid)
 {
     SendBatch(taskid - TASK_QUERY);
 }
-
 public cb_Comp(id, const cvar[], const value[], const param[])
 {
     if (id < 1 || id >= MAXP || !is_user_connected(id) || g_bPcDone[id])
@@ -1416,7 +1422,6 @@ public task_QueryTimeout(taskid)
         return;
     PcDone(id);
 }
-
 PcDone(id)
 {
     g_bPcDone[id] = true;
@@ -1428,14 +1433,12 @@ PcDone(id)
     }
     CheckFingerprint(id);
 }
-
 public client_connect(id)
 {
     ResetPlayer(id);
     if (is_user_bot(id) || is_user_hltv(id))
         g_bIgnore[id] = true;
 }
-
 #if AMXX_VERSION_NUM < 190
 public client_authorized(id)
 #else
@@ -1451,7 +1454,6 @@ public client_authorized(id, const authid[])
     if (idx >= 0)
         Enforce(id, idx, why);
 }
-
 public client_putinserver(id)
 {
     if (is_user_bot(id) || is_user_hltv(id))
@@ -1489,7 +1491,6 @@ public client_infochanged(id)
     if (idx >= 0)
         Enforce(id, idx, why);
 }
-
 #if AMXX_VERSION_NUM < 183
 public client_disconnect(id)
 #else
@@ -1543,7 +1544,6 @@ public native_fp_get_match(plugin, params)
         return 0;
     return g_iMatchId[id];
 }
-
 public cmd_Ban(id, level, cid)
 {
     if (!cmd_access(id, level, cid, 2))
@@ -1591,7 +1591,6 @@ public cmd_Ban(id, level, cid)
     console_print(id, "[ACB] %s: fingerprint ban (%s) queued, PC values are collected first", name, left);
     return PLUGIN_HANDLED;
 }
-
 public cmd_Unban(id, level, cid)
 {
     if (!cmd_access(id, level, cid, 2))
@@ -1617,7 +1616,6 @@ public cmd_Unban(id, level, cid)
     console_print(id, "[ACB] ban #%d (%s) removed. Linked bans (parent #%d) stay, remove them too if needed.", banId, name, banId);
     return PLUGIN_HANDLED;
 }
-
 public cmd_List(id, level, cid)
 {
     if (!cmd_access(id, level, cid, 1))
@@ -1655,7 +1653,6 @@ public cmd_List(id, level, cid)
     }
     return PLUGIN_HANDLED;
 }
-
 public cmd_Info(id, level, cid)
 {
     if (!cmd_access(id, level, cid, 2))
@@ -1709,7 +1706,6 @@ public cmd_Info(id, level, cid)
     fclose(f);
     return PLUGIN_HANDLED;
 }
-
 public cmd_Fp(id, level, cid)
 {
     if (!cmd_access(id, level, cid, 2))
@@ -1746,7 +1742,6 @@ public cmd_Fp(id, level, cid)
     console_print(id, "  (* = rare value, counts for the fingerprint / редкое значение, идёт в отпечаток)");
     return PLUGIN_HANDLED;
 }
-
 public cmd_Reload(id, level, cid)
 {
     if (!cmd_access(id, level, cid, 1))
